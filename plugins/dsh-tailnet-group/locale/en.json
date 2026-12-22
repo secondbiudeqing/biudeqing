@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Tailnet group chat",
+    "description": "Pulls conversations from DSH instances on other devices into one group chat over Tailscale. Lists sessions per node, lets you pick conversations to create a group, and asks members sequentially or in parallel. Adds a Tailnet group chat settings page and the tailnet_group tool. Install on every device and use the same cluster token.",
+    "detail": "docs/DETAIL.md"
+  }
+}

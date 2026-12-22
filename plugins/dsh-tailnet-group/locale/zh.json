@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "跨端群聊（Tailscale）",
+    "description": "通过 Tailscale 把其他设备上的 DSH 对话拉入同一个群聊：按节点列出可用对话、选择多个对话组建群聊，按顺序或并行向各成员发问并回收回复。提供「跨端群聊」设置页与 tailnet_group 工具；每台设备安装本插件并配置相同集群口令后即可互通。",
+    "detail": "docs/DETAIL.zh.md"
+  }
+}
