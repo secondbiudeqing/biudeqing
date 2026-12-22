@@ -13,10 +13,10 @@ window.__ModuleLoader__.load({
     const zh = {
       "nav": "跨端群聊",
       "title": "跨端群聊",
-      "subtitle": "通过 Tailscale 把多台设备上的 DSH 对话拉进同一个群聊，让它们围绕同一件事协同推进。",
+      "subtitle": "对话仍留在各自设备的原工作区和工具环境里；跨端群聊只把消息实时共享给同一群聊中的其他对话。",
       "tab.nodes": "节点",
-      "tab.pull": "拉入对话",
-      "tab.groups": "群聊",
+      "tab.pull": "接入对话",
+      "tab.groups": "实时群聊",
       "refresh": "刷新",
       "loading": "正在读取节点状态…",
       "loadFailed": "读取失败",
@@ -46,7 +46,7 @@ window.__ModuleLoader__.load({
       "node.listenPort": "监听端口",
       "node.advertise": "对外通告地址（可选）",
       "node.token": "集群口令",
-      "node.timeout": "等待成员回复超时（秒）",
+      "node.timeout": "对端请求超时（秒）",
       "node.tokenShow": "显示",
       "node.tokenHide": "隐藏",
       "node.tokenNew": "重新生成",
@@ -62,7 +62,7 @@ window.__ModuleLoader__.load({
       "node.firewallHint": "其他设备连不上时，检查系统防火墙是否放行了本机 DSH 的入站 TCP 端口（首次监听可能弹窗，请允许）。",
       "node.unsaved": "有未保存的修改",
       "node.unsavedLeave": "节点设置还有未保存的修改，离开后会丢弃。确定离开吗？",
-      "node.timeoutHint": "每个成员一次回复最多等这么久（30–900 秒）。",
+      "node.timeoutHint": "对端 HTTP 监听请求的超时上限（30–900 秒）。",
       "peer.section": "已连接节点",
       "peer.desc": "添加对方设备的 Tailscale 地址（通常是 http://100.x.y.z:8791），连接成功后才能看到它的对话。",
       "peer.empty": "还没有添加其他设备。",
@@ -166,16 +166,51 @@ window.__ModuleLoader__.load({
       "group.confirmCancel": "确认停止",
       "group.cancelHint": "停止只结束本端的汇总和等待；已经发给各成员的提问不会被撤回。",
       "group.cancelDone": "本轮已停止",
+      "live.subtitle": "对话仍留在各自设备的原工作区和工具环境里；跨端群聊只把消息实时共享给同一群聊中的其他对话。",
+      "live.pullTitle": "把对话接入实时共享群聊",
+      "live.pullDesc": "勾选一个或多个对话创建群聊，或把新对话加入已有群聊。每个对话继续在原来的 DSH 设备和环境中运行。",
+      "live.autoReply": "其他成员的人类消息自动唤醒本对话代理",
+      "live.autoReplyHint": "开启：其他对话里的人类消息会进入本对话并触发代理回复。关闭：只作为上下文同步，不自动唤醒。代理解答们的回复始终只作为上下文同步，不自动唤醒其他代理。",
+      "live.create": "创建实时群聊",
+      "live.creating": "正在连接成员对话…",
+      "live.join": "加入群聊",
+      "live.joining": "正在加入…",
+      "live.selectedHint": "成员对话保持在本机或远端的原环境中，只同步消息与上下文。",
+      "live.desc": "这里的消息来自各成员对话本身。在任意成员对话里输入内容，或使用下面的公共输入框，都会实时同步给同一群聊的其他成员；对话仍在各自设备的原环境中运行。",
+      "live.composerLabel": "群聊公共输入框（会唤醒所有成员对话）",
+      "live.composerPlaceholder": "以群聊身份发一条消息，所有成员对话都会在自己的环境中收到并回复…",
+      "live.composerHint": "这里发出的消息会进入所有成员对话；成员在原设备原环境里的回复会自动同步回来。",
+      "live.composerSend": "发给全员",
+      "live.composerSending": "发送中…",
+      "live.autoShort": "自动回复",
+      "live.contextOnlyShort": "仅同步",
+      "live.members": "成员",
+      "live.noMessages": "群里还没有消息。在任一成员的对话里直接聊天，内容就会实时同步到这里；也可以用下面的公共输入框发消息。",
+      "live.groupComposer": "群聊公共输入框",
+      "live.dockTitle": "跨端群聊",
+      "live.dockExpand": "展开",
+      "live.dockCollapse": "收起",
+      "live.dockNoRecent": "暂无消息；在任意成员对话里发言即可实时共享。",
+      "live.dockComposer": "发一条群聊消息（会唤醒所有成员）…",
+      "live.dockSend": "发送",
+      "live.dockSending": "发送中…",
+      "live.dockDisconnected": "同步暂时离线",
+      "live.dockLocal": "本机协调",
+      "live.memberLabel": "成员",
+      "live.live": "实时同步",
+      "live.system": "系统",
+      "live.newGroup": "新建群聊",
+      "live.pullContext": "其他成员的人类消息会自动进入本对话并唤醒代理；代理回复仅用于同步上下文。",
       "localNodeName": "本机",
     }
 
     const en = {
       "nav": "Tailnet group chat",
       "title": "Tailnet group chat",
-      "subtitle": "Pull DSH conversations from several devices into one group chat over Tailscale so they can work on the same task together.",
+      "subtitle": "Conversations stay in their own device's workspace and tool environment; the plugin only shares messages live with the other conversations in the room.",
       "tab.nodes": "Nodes",
-      "tab.pull": "Add conversations",
-      "tab.groups": "Groups",
+      "tab.pull": "Join conversations",
+      "tab.groups": "Live rooms",
       "refresh": "Refresh",
       "loading": "Reading node state…",
       "loadFailed": "Failed to load",
@@ -205,7 +240,7 @@ window.__ModuleLoader__.load({
       "node.listenPort": "Listen port",
       "node.advertise": "Advertised host (optional)",
       "node.token": "Cluster token",
-      "node.timeout": "Member reply timeout (seconds)",
+      "node.timeout": "Peer request timeout (seconds)",
       "node.tokenShow": "Show",
       "node.tokenHide": "Hide",
       "node.tokenNew": "Regenerate",
@@ -221,7 +256,7 @@ window.__ModuleLoader__.load({
       "node.firewallHint": "If another device cannot connect, make sure the system firewall admits inbound TCP to DSH on this port (Windows may ask on first listen).",
       "node.unsaved": "Unsaved changes",
       "node.unsavedLeave": "Node settings have unsaved changes that will be lost. Leave anyway?",
-      "node.timeoutHint": "Maximum wait per member reply (30–900 seconds).",
+      "node.timeoutHint": "Timeout ceiling for peer HTTP listener requests (30–900 seconds).",
       "peer.section": "Connected nodes",
       "peer.desc": "Add the other device's Tailscale address (usually http://100.x.y.z:8791). Only reachable nodes can list conversations.",
       "peer.empty": "No other devices added yet.",
@@ -325,6 +360,41 @@ window.__ModuleLoader__.load({
       "group.confirmCancel": "Confirm stop",
       "group.cancelHint": "Stopping ends collection on this device; questions already sent to members are not retracted.",
       "group.cancelDone": "Round stopped",
+      "live.subtitle": "Conversations stay in their own device's workspace and tool environment; the plugin only shares messages live with the other conversations in the room.",
+      "live.pullTitle": "Connect conversations to a live room",
+      "live.pullDesc": "Select conversations to create a room, or add new conversations to an existing room. Every conversation keeps running on its original DSH device and environment.",
+      "live.autoReply": "Wake this conversation's agent on human messages from other members",
+      "live.autoReplyHint": "On: human messages from other conversations enter this conversation and trigger an agent reply. Off: they are synced as context only. Agents' replies are always context-only, so agents never trigger each other in a loop.",
+      "live.create": "Create live room",
+      "live.creating": "Connecting member conversations…",
+      "live.join": "Join room",
+      "live.joining": "Joining…",
+      "live.selectedHint": "Member conversations stay in their own environment; only messages and context are shared.",
+      "live.desc": "Messages here come from the member conversations themselves. Anything typed in any member conversation, or in the public composer below, is synced live to the other members; every conversation keeps running in its original environment.",
+      "live.composerLabel": "Public room composer (wakes every member conversation)",
+      "live.composerPlaceholder": "Send a room message as the group; every member conversation receives it in its own environment and replies…",
+      "live.composerHint": "Messages sent here enter every member conversation; replies produced in their original environments are synced back automatically.",
+      "live.composerSend": "Send to all",
+      "live.composerSending": "Sending…",
+      "live.autoShort": "Auto reply",
+      "live.contextOnlyShort": "Sync only",
+      "live.members": "Members",
+      "live.noMessages": "No messages yet. Chat in any member conversation and it syncs here live, or use the public composer below.",
+      "live.groupComposer": "Public room composer",
+      "live.dockTitle": "Tailnet group",
+      "live.dockExpand": "Expand",
+      "live.dockCollapse": "Collapse",
+      "live.dockNoRecent": "No messages yet; speak in any member conversation to share it live.",
+      "live.dockComposer": "Send a room message (wakes every member)…",
+      "live.dockSend": "Send",
+      "live.dockSending": "Sending…",
+      "live.dockDisconnected": "Sync temporarily offline",
+      "live.dockLocal": "Local coordinator",
+      "live.memberLabel": "Member",
+      "live.live": "Live",
+      "live.system": "System",
+      "live.newGroup": "New room",
+      "live.pullContext": "Human messages from other members wake this conversation's agent; agent replies are used only as synced context.",
       "localNodeName": "Local",
     }
 
@@ -704,9 +774,7 @@ window.__ModuleLoader__.load({
       const [query, setQuery] = useState("")
       const [selected, setSelected] = useState({})
       const [groupName, setGroupName] = useState(tr("pull.groupNameDefault"))
-      const [mode, setMode] = useState("sequential")
-      const [importHistory, setImportHistory] = useState(true)
-      const [importLimit, setImportLimit] = useState("12")
+      const [autoReply, setAutoReply] = useState(true)
       const [busy, setBusy] = useState("")
       const [notice, setNotice] = useState(null)
 
@@ -725,6 +793,7 @@ window.__ModuleLoader__.load({
         setSelected({})
         setNotice(null)
         setGroupName(addTarget ? (addTarget.name || tr("pull.groupNameDefault")) : tr("pull.groupNameDefault"))
+        setAutoReply(true)
       }, [addTarget ? addTarget.id : "new"])
 
       const current = cache[nodeKey] || { items: [], loading: true, error: "" }
@@ -749,17 +818,16 @@ window.__ModuleLoader__.load({
         if (!addTarget && !groupName.trim()) { setNotice({ tone: "error", text: tr("pull.needName") }); return }
         setBusy("create"); setNotice(null)
         const members = chosen.map((m) => ({ nodeKey: m.nodeKey, sessionId: m.sessionId }))
-        const limit = Math.max(1, Math.min(40, Math.trunc(Number(importLimit)) || 12))
         try {
           let data
           if (addTarget) {
-            data = await apiRequest("/groups/" + encodeURIComponent(addTarget.id) + "/members", { method: "POST", body: { members, importHistory, importLimit: limit }, timeoutMs: 180000 })
+            data = await apiRequest("/groups/" + encodeURIComponent(addTarget.id) + "/members", { method: "POST", body: { members }, timeoutMs: 240000 })
           } else {
-            data = await apiRequest("/groups", { method: "POST", body: { name: groupName.trim(), mode, members, importHistory, importLimit: limit }, timeoutMs: 180000 })
+            data = await apiRequest("/groups", { method: "POST", body: { name: groupName.trim(), members, autoReply }, timeoutMs: 240000 })
           }
           setSelected({})
           await onRefresh()
-          onCreated(data.result.group.id, data.result.warnings || [])
+          onCreated(data.result.group.id, [])
         } catch (error) {
           setNotice({ tone: "error", text: String(error.message || error) })
         } finally { setBusy("") }
@@ -769,10 +837,10 @@ window.__ModuleLoader__.load({
 
       return h("div", { style: S.col },
         h("div", { style: S.card },
-          h("h2", { style: S.h2 }, addTarget ? tr("pull.addTo") + "「" + addTarget.name + "」" : tr("pull.title")),
-          h("p", { style: S.p }, tr("pull.desc")),
+          h("h2", { style: S.h2 }, addTarget ? tr("live.join") + "「" + addTarget.name + "」" : tr("live.pullTitle")),
+          h("p", { style: S.p }, tr("live.pullDesc")),
           h("div", { style: S.row },
-            h("span", { style: S.label, }, tr("pull.node")),
+            h("span", { style: S.label }, tr("pull.node")),
             h("select", { style: Object.assign({}, S.select, { maxWidth: "340px" }), value: nodeKey, onChange: (e) => setNodeKey(e.target.value) },
               ...nodes.map((n) => h("option", { key: n.key, value: n.key }, n.key === "local" ? n.name + " · " + state.node.name : n.name + (n.url ? "  (" + n.url + ")" : "")))),
             h(Btn, { small: true, disabled: current.loading, onClick: () => load(nodeKey, true) }, tr("pull.reload"))),
@@ -810,7 +878,8 @@ window.__ModuleLoader__.load({
                 h("span", { style: S.spacer }),
                 h(Btn, { small: true, onClick: () => setSelected({}) }, tr("pull.clear"))),
               h("div", { style: S.wrap },
-                ...selectedKeys.map((key) => h(Pill, { key, tone: "brand" }, (selected[key].title || "") + " @ " + selected[key].nodeName))))
+                ...selectedKeys.map((key) => h(Pill, { key, tone: "brand" }, (selected[key].title || "") + " @ " + selected[key].nodeName))),
+              h("span", { style: S.hint }, tr("live.selectedHint")))
           : null,
 
         h("div", { style: S.card },
@@ -819,27 +888,37 @@ window.__ModuleLoader__.load({
             : h("div", { style: S.grid2 },
                 h(Field, { label: tr("pull.groupName") },
                   h("input", { style: S.input, value: groupName, maxLength: 120, placeholder: tr("pull.groupNameDefault"), onChange: (e) => setGroupName(e.target.value) })),
-                h(Field, { label: tr("pull.mode") },
-                  h("select", { style: S.select, value: mode, onChange: (e) => setMode(e.target.value) },
-                    h("option", { value: "sequential" }, tr("pull.modeSeq")),
-                    h("option", { value: "parallel" }, tr("pull.modePar"))))),
-          h("div", { style: S.wrap },
-            h("label", { style: S.row, cursor: "pointer" },
-              h("input", { type: "checkbox", checked: importHistory, onChange: (e) => setImportHistory(e.target.checked), style: { accentColor: C.brand } }),
-              h("span", { style: S.h3 }, tr("pull.import"))),
-            importHistory
-              ? h("input", { style: Object.assign({}, S.input, { width: "74px" }), type: "number", min: 1, max: 40, value: importLimit, onChange: (e) => setImportLimit(e.target.value) })
-              : null,
-            importHistory ? h("span", { style: S.hint }, tr("pull.importHint")) : null),
+                h("div", { style: S.col },
+                  h("label", { style: S.row, cursor: "pointer" },
+                    h("input", { type: "checkbox", checked: autoReply, onChange: (e) => setAutoReply(e.target.checked), style: { accentColor: C.brand } }),
+                    h("span", { style: S.h3 }, tr("live.autoReply"))),
+                  h("span", { style: S.hint }, tr("live.autoReplyHint")))),
           h(Notice, { notice }),
           h("div", { style: S.wrap },
-            h("span", { style: S.hint }, addTarget ? tr("group.historyNote") : ""),
+            h("span", { style: S.hint }, addTarget ? "" : tr("live.pullContext")),
             h("span", { style: S.spacer }),
             h(Btn, { primary: true, disabled: !!busy || selectedCount === 0, onClick: submit },
-              busy === "create" ? (addTarget ? tr("pull.joining") : tr("pull.creating")) : (addTarget ? tr("pull.join") : tr("pull.create"))))))
+              busy === "create" ? (addTarget ? tr("live.joining") : tr("live.creating")) : (addTarget ? tr("live.join") : tr("live.create"))))))
     }
 
-    // ── Groups tab ───────────────────────────────────────────────────
+    // ── Shared room message rendering ────────────────────────────────
+    function roomMessageLabel(m, tr) {
+      if (m.role === "assistant") return (m.memberName || tr("live.memberLabel")) + (m.nodeName ? " · " + m.nodeName : "")
+      if (m.role === "system") return tr("live.system")
+      if (!m.memberId) return tr("live.groupComposer") + " · " + tr("group.you")
+      return (m.memberName || tr("live.memberLabel")) + (m.nodeName ? " · " + m.nodeName : "")
+    }
+
+    function renderRoomMessage(m, tr, compact) {
+      const human = m.role === "user"
+      const style = Object.assign({}, S.msgBubble, human ? S.msgUser : S.msgAssistant, compact ? { padding: "5px 8px", maxWidth: "96%" } : null)
+      const textStyle = compact ? Object.assign({}, S.msgText, { fontSize: "12px", lineHeight: "18px" }) : S.msgText
+      return h("div", { key: m.id || m.seq, style },
+        h("div", { style: S.msgMeta }, h("span", null, roomMessageLabel(m, tr)), h("span", null, fmtClock(m.ts))),
+        h("div", { style: textStyle }, m.text))
+    }
+
+    // ── Live rooms tab ──────────────────────────────────────────────
     function GroupPanel({ state, tr, selectedGroupId, onSelectGroup, onGoPull, onAddMembers, onRefresh }) {
       const groups = (state.groups || []).slice().sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")))
       const [detail, setDetail] = useState(null)
@@ -850,8 +929,6 @@ window.__ModuleLoader__.load({
       const [editingName, setEditingName] = useState(false)
       const [nameDraft, setNameDraft] = useState("")
       const [confirmDelete, setConfirmDelete] = useState(false)
-      const [confirmCancelId, setConfirmCancelId] = useState("")
-      const [pollSignal, setPollSignal] = useState(0)
       const scrollRef = useRef(null)
       const selectedRef = useRef(selectedGroupId)
       selectedRef.current = selectedGroupId
@@ -878,7 +955,6 @@ window.__ModuleLoader__.load({
         setBusy("")
         setEditingName(false)
         setConfirmDelete(false)
-        setConfirmCancelId("")
         setNameDraft("")
       }, [selectedGroupId])
 
@@ -888,28 +964,21 @@ window.__ModuleLoader__.load({
         let timer = null
         const tick = async () => {
           if (!alive) return
-          if (typeof document !== "undefined" && document.visibilityState === "hidden") {
-            timer = setTimeout(tick, 8000)
-            return
-          }
-          const groupNow = await loadDetail(selectedGroupId)
-          if (!alive) return
-          timer = setTimeout(tick, groupNow?.activeRound?.status === "running" ? 1500 : 8000)
+          if (typeof document === "undefined" || document.visibilityState !== "hidden") await loadDetail(selectedGroupId)
+          if (alive) timer = setTimeout(tick, 1500)
         }
         tick()
         return () => { alive = false; if (timer) clearTimeout(timer) }
-      }, [selectedGroupId, pollSignal])
+      }, [selectedGroupId])
 
       useEffect(() => {
         const el = scrollRef.current
         if (el) el.scrollTop = el.scrollHeight
-      }, [detail ? detail.messages.length : 0, detail?.activeRound?.status, selectedGroupId])
+      }, [detail ? detail.messages.length : 0, selectedGroupId])
 
       const group = detail && detail.id === selectedGroupId ? detail : null
-      const running = group?.activeRound?.status === "running"
       const members = group?.members || []
       const messages = group?.messages || []
-      const round = group?.activeRound || null
 
       const patchGroup = async (patch, okText) => {
         const target = group
@@ -928,7 +997,7 @@ window.__ModuleLoader__.load({
       }
 
       const deleteGroup = async () => {
-        if (!group || running) return
+        if (!group || busy) return
         if (!confirmDelete) { setConfirmDelete(true); return }
         setBusy("delete"); setNotice(null)
         try {
@@ -944,7 +1013,7 @@ window.__ModuleLoader__.load({
       }
 
       const removeMember = async (memberId) => {
-        if (!group || running || busy) return
+        if (!group || busy) return
         setBusy("member"); setNotice(null)
         const targetId = group.id
         try {
@@ -963,93 +1032,47 @@ window.__ModuleLoader__.load({
         if (ok) setEditingName(false)
       }
 
-      const cancelRound = async () => {
-        const target = group
-        if (!target || !running || busy) return
-        const roundId = target.activeRound?.id || ""
-        if (confirmCancelId !== roundId) { setConfirmCancelId(roundId); return }
-        setBusy("cancel"); setNotice(null)
-        try {
-          await apiRequest("/groups/" + encodeURIComponent(target.id) + "/cancel", { method: "POST" })
-          setConfirmCancelId("")
-          if (selectedRef.current === target.id) {
-            await loadDetail(target.id)
-            setNotice({ tone: "success", text: tr("group.cancelDone") })
-            await onRefresh()
-          }
-        } catch (error) {
-          if (selectedRef.current === target.id) setNotice({ tone: "error", text: String(error.message || error) })
-        } finally { setBusy("") }
-      }
-
       const send = async () => {
         const target = group
         const text = sendText.trim()
-        if (!target || !text || running || busy) return
+        if (!target || !text || busy) return
         const targetId = target.id
         setSendText(""); setBusy("send"); setNotice(null)
         try {
-          await apiRequest("/groups/" + encodeURIComponent(targetId) + "/send", { method: "POST", body: { text } })
+          await apiRequest("/groups/" + encodeURIComponent(targetId) + "/composer", { method: "POST", body: { text }, timeoutMs: 20000 })
           if (selectedRef.current === targetId) {
-            setPollSignal((n) => n + 1)
             await loadDetail(targetId)
             await onRefresh()
           }
         } catch (error) {
           if (selectedRef.current === targetId) {
             setSendText((current) => current ? current : text)
-            setNotice({ tone: "error", text: tr("group.sendFailed") + "：" + String(error.message || error) })
+            setNotice({ tone: "error", text: tr("pull.loadFailed") + "：" + String(error.message || error) })
           }
         } finally { setBusy("") }
       }
-
-      const renderMessage = (m) => {
-        const isUser = m.role === "user"
-        const imported = m.imported === true
-        let label
-        if (imported) {
-          label = tr("group.imported") + " · " + (m.memberName || tr("group.member")) + (m.nodeName ? " @" + m.nodeName : "") + " · " + (isUser ? tr("group.sessionUser") : tr("group.sessionAssistant"))
-        } else if (isUser) {
-          label = tr("group.you")
-        } else {
-          label = (m.memberName || tr("group.member")) + (m.nodeName ? " · " + m.nodeName : "")
-        }
-        return h("div", { key: m.id, style: Object.assign({}, S.msgBubble, isUser ? S.msgUser : S.msgAssistant, imported ? S.msgImported : null) },
-          h("div", { style: S.msgMeta }, h("span", null, label), h("span", null, fmtClock(m.ts))),
-          h("div", { style: S.msgText }, m.text))
-      }
-
-      const memberStatus = (r) => {
-        if (r.status === "pending") return { tone: "neutral", text: tr("group.memberPending") }
-        if (r.status === "running") return { tone: "warn", text: tr("group.memberRunning") }
-        if (r.status === "done") return { tone: "success", text: tr("group.memberDone") }
-        return { tone: "error", text: tr("group.memberError") }
-      }
-
-      const failed = round && round.status !== "running" ? (round.responses || []).filter((r) => r.status === "error") : []
 
       const left = h("div", { style: { flex: "0 1 238px", minWidth: "200px", display: "flex", flexDirection: "column", gap: "8px", minWidth: 0 } },
         h("div", { style: S.wrap },
           h("span", { style: S.h3 }, tr("group.listTitle")),
           h("span", { style: S.spacer }),
-          h(Btn, { small: true, primary: true, onClick: onGoPull }, tr("group.newGroup"))),
+          h(Btn, { small: true, primary: true, onClick: onGoPull }, tr("live.newGroup"))),
         groups.length === 0 ? null : h("div", { style: S.col },
           ...groups.map((g) => h("button", {
-            key: g.id,
-            type: "button",
-            onClick: () => onSelectGroup(g.id),
+            key: g.id, type: "button", onClick: () => onSelectGroup(g.id),
             style: Object.assign({}, S.groupListItem, g.id === selectedGroupId ? S.groupListItemActive : null),
           },
             h("div", { style: S.wrap },
               h("span", { style: S.h3 }, g.name),
-              g.activeRound?.status === "running" ? h(Pill, { tone: "warn" }, tr("group.runningNow")) : null),
-            h("span", { style: S.hint }, tr("group.memberCount", { n: g.memberCount }) + " · " + tr("group.msgCount", { n: g.messageCount }))))))
+              h(Pill, { tone: "success" }, tr("live.live"))),
+            h("span", { style: S.hint }, tr("group.memberCount", { n: g.memberCount }) + " · " + tr("group.msgCount", { n: g.messageCount })),
+            g.lastMessagePreview ? h("span", { style: S.hint }, g.lastMessagePreview) : null))))
 
       if (!groups.length) {
         return h("div", { style: S.card },
           h("h2", { style: S.h2 }, tr("group.emptyTitle")),
-          h("p", { style: S.p }, tr("group.emptyDesc")),
-          h("div", null, h(Btn, { primary: true, onClick: onGoPull }, tr("group.createFirst"))))
+          h("p", { style: S.p }, tr("live.noMessages")),
+          h("div", null, h(Btn, { primary: true, onClick: onGoPull }, tr("live.pullTitle"))))
       }
 
       let right
@@ -1070,28 +1093,28 @@ window.__ModuleLoader__.load({
                   h(Btn, { small: true, onClick: () => setEditingName(false) }, tr("common.cancel")))
               : h("div", { style: S.wrap },
                   h("h2", { style: S.h2 }, group.name),
-                  running ? h(Pill, { tone: "warn" }, tr("group.runningNow")) : null,
+                  h(Pill, { tone: "success" }, tr("live.live")),
                   h("span", { style: S.spacer }),
                   h(Btn, { small: true, disabled: !!busy, onClick: () => { setNameDraft(group.name); setEditingName(true) } }, tr("group.rename")),
-                  h(Btn, { small: true, disabled: running || !!busy, onClick: () => onAddMembers(group.id) }, tr("group.addMember")),
+                  h(Btn, { small: true, disabled: !!busy, onClick: () => onAddMembers(group.id) }, tr("group.addMember")),
                   confirmDelete
                     ? h("span", { style: S.row },
                         h(Btn, { small: true, danger: true, disabled: !!busy, onClick: deleteGroup }, tr("common.confirmDelete")),
                         h(Btn, { small: true, disabled: !!busy, onClick: () => setConfirmDelete(false) }, tr("common.cancel")))
-                    : h(Btn, { small: true, danger: true, disabled: running || !!busy, title: tr("group.deleteHint"), onClick: deleteGroup }, tr("group.delete"))),
+                    : h(Btn, { small: true, danger: true, disabled: !!busy, title: tr("group.deleteHint"), onClick: deleteGroup }, tr("group.delete"))),
+            h("p", { style: S.p }, tr("live.desc")),
             h("div", { style: S.wrap },
-              h("span", { style: S.label }, tr("group.mode")),
-              h("select", { style: Object.assign({}, S.select, { width: "auto", maxWidth: "360px" }), value: group.mode, disabled: running || !!busy, onChange: (e) => patchGroup({ mode: e.target.value }) },
-                h("option", { value: "sequential" }, tr("pull.modeSeq")),
-                h("option", { value: "parallel" }, tr("pull.modePar"))),
-              h("span", { style: S.hint }, tr("group.memberCount", { n: members.length }) + " · " + tr("group.msgCount", { n: messages.length }))),
+              h("label", { style: S.row, cursor: "pointer" },
+                h("input", { type: "checkbox", checked: group.autoReply !== false, disabled: !!busy, onChange: (e) => patchGroup({ autoReply: e.target.checked }, tr("common.saved")), style: { accentColor: C.brand } }),
+                h("span", { style: S.h3 }, tr("live.autoReply"))),
+              h("span", { style: S.hint }, tr("live.autoReplyHint"))),
             h("div", { style: S.wrap },
-              h("span", { style: S.label }, tr("group.members")),
+              h("span", { style: S.label }, tr("live.members")),
               members.length === 0
                 ? h("span", { style: S.hint }, tr("group.noMembers"))
                 : members.map((m) => h("span", { key: m.id, style: { display: "inline-flex", alignItems: "center", gap: "4px", padding: "2px 6px 2px 9px", borderRadius: "999px", border: `1px solid ${C.border}`, background: C.layer2, fontSize: "12px", lineHeight: "18px", maxWidth: "100%" } },
                     h("span", { style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: "230px" }, title: (m.title || "") + (m.cwd ? "\n" + m.cwd : "") }, (m.title || tr("pull.noSession")) + " · " + m.nodeName),
-                    h("button", { type: "button", title: tr("group.removeMember"), "aria-label": tr("group.removeMember") + "：" + (m.title || ""), disabled: running || !!busy, onClick: () => removeMember(m.id), style: { border: "none", background: "transparent", color: C.sub, cursor: (running || busy) ? "default" : "pointer", padding: "0 2px", font: "inherit", lineHeight: "18px", opacity: (running || busy) ? 0.4 : 1 } }, "×"))))),
+                    h("button", { type: "button", title: tr("group.removeMember"), "aria-label": tr("group.removeMember") + "：" + (m.title || ""), disabled: !!busy, onClick: () => removeMember(m.id), style: { border: "none", background: "transparent", color: C.sub, cursor: busy ? "default" : "pointer", padding: "0 2px", font: "inherit", lineHeight: "18px", opacity: busy ? 0.4 : 1 } }, "×"))))),
 
           detailError
             ? h("div", { style: S.notice("warn") }, h("span", { style: S.grow }, tr("loadFailed") + "：" + detailError))
@@ -1099,58 +1122,120 @@ window.__ModuleLoader__.load({
 
           h("div", { ref: scrollRef, style: S.chatBox, role: "log", "aria-live": "polite", "aria-label": tr("group.title") },
             messages.length === 0
-              ? h("div", { style: Object.assign({}, S.hint, { margin: "auto", textAlign: "center", maxWidth: "360px", padding: "20px 0" }) }, tr("group.emptyChat"))
-              : messages.map(renderMessage)),
-
-          running
-            ? h("div", { style: Object.assign({}, S.subCard, { borderColor: C.warn }) },
-                h("div", { style: S.wrap },
-                  h("span", { style: S.h3 }, tr("group.roundRunning")),
-                  h(Pill, { tone: "warn" }, round.mode === "parallel" ? tr("group.roundPar") : tr("group.roundSeq")),
-                  h("span", { style: S.spacer }),
-                  h("span", { style: S.hint }, fmtClock(round.startedAt))),
-                h("div", { style: S.wrap },
-                  ...(round.responses || []).map((r) => {
-                    const st = memberStatus(r)
-                    return h(Pill, { key: r.memberId, tone: st.tone }, (r.memberName || tr("group.member")) + " · " + st.text)
-                  })),
-                h("div", { style: S.wrap },
-                  h("span", { style: S.hint }, tr("group.cancelHint")),
-                  h("span", { style: S.spacer }),
-                  confirmCancelId === round.id
-                    ? h("span", { style: S.row },
-                        h(Btn, { small: true, danger: true, disabled: !!busy, onClick: cancelRound }, busy === "cancel" ? tr("common.saving") : tr("group.confirmCancel")),
-                        h(Btn, { small: true, disabled: !!busy, onClick: () => setConfirmCancelId("") }, tr("common.cancel")))
-                    : h(Btn, { small: true, danger: true, disabled: !!busy, onClick: cancelRound }, tr("group.cancelRound"))))
-            : null,
-
-          failed.length > 0 || (round && round.status === "error")
-            ? h("div", { style: S.notice("error") },
-                h("div", { style: S.grow },
-                  h("div", { style: S.h3 }, round.cancelled ? tr("group.roundStopped") : round.status === "error" ? tr("group.roundError") : tr("group.failedTitle")),
-                  ...failed.map((r) => h("div", { key: r.memberId, style: S.hint }, (r.memberName || tr("group.member")) + "：" + (r.error || tr("group.memberError")))),
-                  round.error ? h("div", { style: S.hint }, round.error) : null))
-            : null,
+              ? h("div", { style: Object.assign({}, S.hint, { margin: "auto", textAlign: "center", maxWidth: "380px", padding: "20px 0" }) }, tr("live.noMessages"))
+              : messages.map((m) => renderRoomMessage(m, tr, false))),
 
           h(Notice, { notice }),
 
           h("div", { style: S.card },
+            h("span", { style: S.label }, tr("live.composerLabel")),
             h("textarea", {
-              style: S.textarea,
-              value: sendText,
-              placeholder: tr("group.inputPlaceholder"),
-              "aria-label": tr("group.inputPlaceholder"),
+              style: S.textarea, value: sendText, placeholder: tr("live.composerPlaceholder"),
+              "aria-label": tr("live.composerLabel"),
               onChange: (e) => setSendText(e.target.value),
               onKeyDown: (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); send() } },
               rows: 3,
             }),
             h("div", { style: S.wrap },
-              h("span", { style: S.hint }, running ? tr("group.pending") : tr("group.inputHint")),
+              h("span", { style: S.hint }, tr("live.composerHint")),
               h("span", { style: S.spacer }),
-              h(Btn, { primary: true, disabled: running || !!busy || !sendText.trim(), onClick: send }, busy === "send" ? tr("group.sending") : tr("group.send")))))
+              h(Btn, { primary: true, disabled: !!busy || !sendText.trim(), onClick: send }, busy === "send" ? tr("live.composerSending") : tr("live.composerSend")))))
       }
 
       return h("div", { style: { display: "flex", gap: "14px", alignItems: "flex-start", flexWrap: "wrap", minWidth: 0 } }, left, right)
+    }
+
+    // ── Conversation dock (live shared room inside each chat) ───────
+    function GroupDock(props) {
+      const tr = makeTranslate(props)
+      const sessionId = typeof props?.sessionId === "string" ? props.sessionId : ""
+      const [payload, setPayload] = useState(null)
+      const [expanded, setExpanded] = useState(false)
+      const [activeRoomId, setActiveRoomId] = useState("")
+      const [text, setText] = useState("")
+      const [busy, setBusy] = useState(false)
+      const [error, setError] = useState("")
+      const scrollRef = useRef(null)
+
+      const load = useCallback(async () => {
+        if (!sessionId) return
+        try {
+          const data = await apiRequest("/session-room?sessionId=" + encodeURIComponent(sessionId))
+          setPayload(data.result)
+          setError("")
+        } catch (err) {
+          setError(String(err.message || err))
+        }
+      }, [sessionId])
+
+      useEffect(() => {
+        setPayload(null); setExpanded(false); setActiveRoomId(""); setText(""); setBusy(false); setError("")
+        if (!sessionId) return undefined
+        let alive = true
+        let timer = null
+        const tick = async () => {
+          if (!alive) return
+          if (typeof document === "undefined" || document.visibilityState !== "hidden") await load()
+          if (alive) timer = setTimeout(tick, 1500)
+        }
+        tick()
+        return () => { alive = false; if (timer) clearTimeout(timer) }
+      }, [sessionId])
+
+      const rooms = payload && Array.isArray(payload.rooms) ? payload.rooms : []
+      const room = rooms.find((r) => r.roomId === activeRoomId) || rooms[0] || null
+
+      useEffect(() => {
+        const el = scrollRef.current
+        if (el && expanded) el.scrollTop = el.scrollHeight
+      }, [expanded, room ? room.messages.length : 0, room?.roomId])
+
+      if (!sessionId || !room) return null
+
+      const messages = room.messages || []
+      const last = messages[messages.length - 1]
+      const statusText = room.connected === false ? tr("live.dockDisconnected") : (room.autoReply === false ? tr("live.contextOnlyShort") : tr("live.autoShort"))
+      const statusTone = room.connected === false ? "error" : (room.autoReply === false ? "neutral" : "success")
+
+      const send = async () => {
+        const value = text.trim()
+        if (!value || busy) return
+        setBusy(true); setError("")
+        setText("")
+        try {
+          await apiRequest("/session-room/send", { method: "POST", body: { sessionId, roomId: room.roomId, text: value }, timeoutMs: 20000 })
+          await load()
+        } catch (err) {
+          setText((current) => current ? current : value)
+          setError(String(err.message || err))
+        } finally { setBusy(false) }
+      }
+
+      return h("div", { style: { border: `1px solid ${C.border}`, borderRadius: "10px", background: C.layer1, padding: "6px 10px", display: "flex", flexDirection: "column", gap: "6px", marginTop: "6px", minWidth: 0 } },
+        h("div", { style: S.wrap },
+          h("span", { style: { fontSize: "12px", fontWeight: 600, color: C.text, whiteSpace: "nowrap" } }, tr("live.dockTitle") + " · " + room.name),
+          h(Pill, { tone: statusTone }, statusText),
+          h("span", { style: S.hint }, tr("group.memberCount", { n: (room.members || []).length })),
+          h("span", { style: S.spacer }),
+          rooms.length > 1
+            ? h("select", { style: Object.assign({}, S.select, { width: "auto", maxWidth: "180px", padding: "2px 6px", fontSize: "12px" }), value: room.roomId, "aria-label": tr("live.dockTitle"), onChange: (e) => { setActiveRoomId(e.target.value); setText("") } },
+                ...rooms.map((r) => h("option", { key: r.roomId, value: r.roomId }, r.name)))
+            : null,
+          h(Btn, { small: true, onClick: () => setExpanded((v) => !v) }, expanded ? tr("live.dockCollapse") : tr("live.dockExpand"))),
+        room.connected === false && room.lastError ? h("span", { style: S.bannerErr() }, room.lastError) : null,
+        !expanded
+          ? h("div", { style: Object.assign({}, S.hint, { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }) },
+              last ? (roomMessageLabel(last, tr) + "：" + String(last.text || "").replace(/\s+/g, " ")) : tr("live.dockNoRecent"))
+          : h("div", { style: S.col },
+              h("div", { ref: scrollRef, style: { border: `1px solid ${C.border}`, borderRadius: "8px", background: C.base, padding: "8px", maxHeight: "220px", overflowY: "auto", display: "flex", flexDirection: "column", gap: "8px" }, role: "log", "aria-live": "polite", "aria-label": tr("live.dockTitle") + " · " + room.name },
+                messages.length === 0
+                  ? h("span", { style: S.hint }, tr("live.dockNoRecent"))
+                  : messages.map((m) => renderRoomMessage(m, tr, true))),
+              h("div", { style: S.row },
+                h("input", { style: S.input, value: text, placeholder: tr("live.dockComposer"), "aria-label": tr("live.dockComposer"), onChange: (e) => setText(e.target.value), onKeyDown: (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send() } } }),
+                h(Btn, { small: true, primary: true, disabled: busy || !text.trim(), onClick: send }, busy ? tr("live.dockSending") : tr("live.dockSend"))),
+              h("span", { style: S.hint }, tr("live.pullContext"))),
+        error ? h("span", { style: S.bannerErr() }, error) : null)
     }
 
     // ── Settings page ────────────────────────────────────────────────
@@ -1248,7 +1333,7 @@ window.__ModuleLoader__.load({
           h("div", { style: S.notice("error") }, h("span", { style: S.grow }, state.error || tr("loadFailed")), h(Btn, { small: true, onClick: () => refresh() }, tr("retry"))))
       }
 
-      const runningCount = (state.groups || []).filter((g) => g.activeRound?.status === "running").length
+      const runningCount = 0
       const tabs = [
         { id: "nodes", label: tr("tab.nodes") + (state.peers.length ? " · " + state.peers.length : "") },
         { id: "pull", label: tr("tab.pull") },
@@ -1321,6 +1406,12 @@ window.__ModuleLoader__.load({
         },
         locale: NAMESPACE,
       }, Page))
+      ctx.slots.inject("conversation.composer.dock", () => ctx.slots.register({
+        name: "conversation.composer.dock",
+        id: "dsh-tailnet-group-room",
+        order: 6,
+        locale: NAMESPACE,
+      }, GroupDock))
     }
 
     return { inject: ["slots", "locale"], apply }

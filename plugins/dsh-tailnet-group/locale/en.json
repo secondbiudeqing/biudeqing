@@ -1,7 +1,7 @@
 {
   "meta": {
-    "title": "Tailnet group chat",
-    "description": "Pulls conversations from DSH instances on other devices into one group chat over Tailscale. Lists sessions per node, lets you pick conversations to create a group, and asks members sequentially or in parallel. Adds a Tailnet group chat settings page and the tailnet_group tool. Install on every device and use the same cluster token.",
+    "title": "Tailnet live group chat",
+    "description": "Connects DSH conversations on several devices to one live shared room over Tailscale while every conversation stays in its own device's workspace and tool environment. A shared room dock appears under each joined conversation; messages sync live, human messages from other members can wake the local agent, and agent replies are synced back automatically. Adds a Tailnet group chat settings page and the tailnet_group tool. Install on every device with the same cluster token.",
     "detail": "docs/DETAIL.md"
   }
 }

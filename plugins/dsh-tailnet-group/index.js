@@ -1,23 +1,25 @@
 /**
- * dsh-tailnet-group · Host half
+ * dsh-tailnet-group v2 · Host half
  *
- * One Host service powers three callers:
- *   - the settings page through same-origin /api/dsh-tailnet-group routes;
- *   - other devices' DSH instances through the token-protected HTTP listener;
- *   - the `tailnet_group` agent tool.
+ * The plugin is a live shared-room layer for conversations that stay inside
+ * their own device's original DSH environment. It observes local session
+ * messages, mirrors them to the room coordinator, polls remote room messages,
+ * and feeds them back into the local session (human messages may wake the
+ * local agent; assistant progress is injected as context only).
  */
-import { TailnetGroupService, SERVICE_TAG } from './lib/service.js'
+import { TailnetGroupService } from './lib/service.js'
 import { stateFilePath } from './lib/store.js'
 
 export const name = 'tailnet-group'
 export const inject = ['tools', 'webServer', 'sessionController']
 
 const UI_PREFIX = '/api/dsh-tailnet-group'
-const VERSION = '1.0.0'
+const VERSION = '2.0.0'
 
 export function apply(ctx) {
   const service = new TailnetGroupService({
     sessionController: ctx.sessionController,
+    agents: typeof ctx.get === 'function' ? ctx.get('agents') : undefined,
     sessionQuery: typeof ctx.get === 'function' ? ctx.get('sessionQuery') : undefined,
     dataFile: stateFilePath(),
     version: VERSION,
@@ -28,6 +30,10 @@ export function apply(ctx) {
     return () => service.dispose()
   }, 'dsh-tailnet-group: node service')
 
+  ctx.on('session/event', (session, event) => {
+    service.onSessionEvent(session, event)
+  })
+
   ctx.effect(() => ctx.webServer.register({
     kind: 'prefix',
     path: UI_PREFIX,
@@ -37,9 +43,9 @@ export function apply(ctx) {
   ctx.effect(() => ctx.tools.register({
     name: 'tailnet_group',
     description:
-      '跨设备 DSH 群聊（Tailscale）。查看本机节点状态与已连接节点，列出本机或远端节点上可选的 DSH 对话，' +
-      '把多个设备的 DSH 对话拉入一个群聊，向群聊发消息并等待各成员回复。' +
-      'nodeKey 用 "local" 表示本机，其余来自 status 的 peers[].id。',
+      '跨端实时群聊（Tailscale）。每个 DSH 对话留在自己设备的原工作区、权限与工具环境中；把多个对话加入同一个实时群聊后，' +
+      '各对话的用户消息和最终回复会自动实时同步到群聊，其他对话的人类消息可以唤醒本对话的代理继续处理，代理回复只作为上下文同步。' +
+      '可查看节点和可拉入的对话，创建/管理实时群聊，或向群聊公共输入框发送一条会唤醒所有成员的消息。',
     parameters: {
       type: 'object',
       properties: {
@@ -51,10 +57,10 @@ export function apply(ctx) {
         nodeKey: { type: 'string', description: 'list_sessions 时的节点：local 或 peers[].id。' },
         groupId: { type: 'string', description: '群聊 ID（get_group / add_members / send）。' },
         name: { type: 'string', description: 'create_group 时的群聊名称。' },
-        mode: { type: 'string', enum: ['sequential', 'parallel'], description: '群聊回复模式，默认 sequential。' },
+        autoReply: { type: 'boolean', description: 'create_group 时是否让其他成员的人类消息自动唤醒本对话代理，默认 true。' },
         members: {
           type: 'array',
-          description: 'create_group / add_members 时要拉入的对话。',
+          description: 'create_group / add_members 时要加入实时群聊的对话。',
           items: {
             type: 'object',
             properties: {
@@ -65,11 +71,7 @@ export function apply(ctx) {
             additionalProperties: false,
           },
         },
-        importHistory: { type: 'boolean', description: '拉入时是否导入最近历史，默认 true。' },
-        importLimit: { type: 'number', description: '每个成员导入的历史条数（1–40），默认 12。' },
-        text: { type: 'string', description: 'send 时要发送到群聊的消息。' },
-        wait: { type: 'boolean', description: 'send 时是否等待所有成员回复，默认 true。' },
-        waitTimeoutMs: { type: 'number', description: 'send 等待超时（毫秒），默认 300000。' },
+        text: { type: 'string', description: 'send 时发送到群聊公共输入框的消息；会唤醒所有成员对话。' },
       },
       required: ['action'],
       additionalProperties: false,
@@ -92,5 +94,3 @@ export function apply(ctx) {
     },
   }), 'dsh-tailnet-group: agent tool')
 }
-
-export { SERVICE_TAG }

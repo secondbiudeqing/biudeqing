@@ -1,11 +1,13 @@
-/** Persistent state for the Tailnet group-chat bundle. No Harness imports: this file is unit-testable. */
+/** Persistent state for the Tailnet group-chat bundle (v2 live-room model). */
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
-export const STATE_VERSION = 1
-export const MAX_GROUP_MESSAGES = 3000
+export const STATE_VERSION = 2
+export const MAX_ROOM_MESSAGES = 5000
+export const MAX_CACHE_MESSAGES = 120
+export const MAX_GROUP_MEMBERS = 24
 
 export function nowIso() {
   return new Date().toISOString()
@@ -63,11 +65,7 @@ function normalizePeer(raw) {
     token: str(raw.token, '', 256),
     nodeId: str(raw.nodeId, '', 100),
     lastTest: raw.lastTest && typeof raw.lastTest === 'object'
-      ? {
-          ok: raw.lastTest.ok === true,
-          at: str(raw.lastTest.at, '', 60),
-          message: str(raw.lastTest.message, '', 400),
-        }
+      ? { ok: raw.lastTest.ok === true, at: str(raw.lastTest.at, '', 60), message: str(raw.lastTest.message, '', 400) }
       : null,
   }
 }
@@ -89,117 +87,175 @@ function normalizeMember(raw) {
   }
 }
 
-function normalizeMessage(raw) {
+export function normalizeMessage(raw, fallbackSeq = 0) {
   if (!raw || typeof raw !== 'object') return null
   const role = ['user', 'assistant', 'system'].includes(raw.role) ? raw.role : null
   const text = typeof raw.text === 'string' ? raw.text : ''
   if (!role || !text) return null
+  const seq = Number.isInteger(raw.seq) && raw.seq >= 0 ? raw.seq : fallbackSeq
   return {
     id: str(raw.id, newId('msg'), 80),
+    seq,
     role,
     text: text.slice(0, 40000),
     ts: str(raw.ts, nowIso(), 60),
-    ...(raw.imported === true ? { imported: true } : {}),
-    ...(raw.roundId ? { roundId: str(raw.roundId, '', 80) } : {}),
-    ...(raw.memberId ? { memberId: str(raw.memberId, '', 80) } : {}),
-    ...(raw.memberName ? { memberName: str(raw.memberName, '', 200) } : {}),
-    ...(raw.nodeName ? { nodeName: str(raw.nodeName, '', 80) } : {}),
-    ...(raw.round === true ? { round: true } : {}),
+    memberId: str(raw.memberId, '', 80),
+    memberName: str(raw.memberName, '', 200),
+    nodeName: str(raw.nodeName, '', 80),
+    origin: str(raw.origin, 'session', 40),
+    ...(raw.clientMessageId ? { clientMessageId: str(raw.clientMessageId, '', 150) } : {}),
   }
 }
 
-function normalizeRound(raw) {
+export function normalizeMemberSummary(raw) {
   if (!raw || typeof raw !== 'object') return null
-  const status = ['running', 'done', 'error'].includes(raw.status) ? raw.status : 'done'
-  const responses = Array.isArray(raw.responses)
-    ? raw.responses.map((r) => ({
-        memberId: str(r?.memberId, '', 80),
-        memberName: str(r?.memberName, '', 200),
-        nodeName: str(r?.nodeName, '', 80),
-        status: ['pending', 'running', 'done', 'error'].includes(r?.status) ? r.status : 'pending',
-        error: str(r?.error, '', 1000),
-        messageId: str(r?.messageId, '', 80),
-        startedAt: str(r?.startedAt, '', 60),
-        completedAt: str(r?.completedAt, '', 60),
-      }))
-    : []
+  const sessionId = str(raw.sessionId, '', 200)
+  const memberId = str(raw.id || raw.memberId, '', 80)
+  if (!sessionId || !memberId) return null
   return {
-    id: str(raw.id, newId('round'), 80),
-    userMessageId: str(raw.userMessageId, '', 80),
-    status,
-    mode: raw.mode === 'parallel' ? 'parallel' : 'sequential',
-    cancelled: raw.cancelled === true,
-    startedAt: str(raw.startedAt, nowIso(), 60),
-    completedAt: str(raw.completedAt, '', 60),
-    error: str(raw.error, '', 1000),
-    responses,
+    id: memberId,
+    sessionId,
+    title: str(raw.title, '未命名对话', 200),
+    nodeName: str(raw.nodeName, '', 80),
+    nodeId: str(raw.nodeId, '', 100),
+    nodeKey: str(raw.nodeKey, '', 100),
   }
 }
 
 function normalizeGroup(raw) {
   if (!raw || typeof raw !== 'object') return null
-  const id = str(raw.id, newId('group'), 80)
-  const messages = Array.isArray(raw.messages)
-    ? raw.messages.map(normalizeMessage).filter(Boolean).slice(-MAX_GROUP_MESSAGES)
-    : []
+  const messages = []
+  const rawMessages = Array.isArray(raw.messages) ? raw.messages : []
+  for (let i = 0; i < rawMessages.length; i++) {
+    const message = normalizeMessage(rawMessages[i], i + 1)
+    if (message) messages.push(message)
+  }
+  for (let i = 0; i < messages.length; i++) if (!Number.isInteger(messages[i].seq) || messages[i].seq <= 0) messages[i].seq = i + 1
+  messages.sort((a, b) => a.seq - b.seq)
+  const maxSeq = messages.reduce((m, x) => Math.max(m, x.seq), 0)
+  const seq = Number.isInteger(raw.seq) && raw.seq >= maxSeq ? raw.seq : maxSeq
   return {
-    id,
-    name: str(raw.name, '跨端协作群聊', 120),
+    id: str(raw.id, newId('group'), 80),
+    name: str(raw.name, '跨端群聊', 120),
     createdAt: str(raw.createdAt, nowIso(), 60),
     updatedAt: str(raw.updatedAt, nowIso(), 60),
-    mode: raw.mode === 'parallel' ? 'parallel' : 'sequential',
-    members: Array.isArray(raw.members) ? raw.members.map(normalizeMember).filter(Boolean).slice(0, 24) : [],
-    messages,
-    activeRound: normalizeRound(raw.activeRound),
+    autoReply: raw.autoReply !== false,
+    seq,
+    members: Array.isArray(raw.members) ? raw.members.map(normalizeMember).filter(Boolean).slice(0, MAX_GROUP_MEMBERS) : [],
+    messages: messages.slice(-MAX_ROOM_MESSAGES),
   }
 }
 
-/** Build a validated in-memory state. A round left running by a previous process is marked interrupted. */
+function normalizeOutboxItem(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  const role = ['user', 'assistant', 'system'].includes(raw.role) ? raw.role : null
+  const text = typeof raw.text === 'string' ? raw.text : ''
+  if (!role || !text.trim()) return null
+  return {
+    id: str(raw.id, newId('out'), 80),
+    role,
+    text: text.slice(0, 40000),
+    clientMessageId: str(raw.clientMessageId, '', 160),
+    createdAt: str(raw.createdAt, nowIso(), 60),
+    attempts: Number.isInteger(raw.attempts) && raw.attempts >= 0 ? raw.attempts : 0,
+    nextAttemptAt: Number.isFinite(Number(raw.nextAttemptAt)) ? Number(raw.nextAttemptAt) : 0,
+  }
+}
+
+function normalizeBinding(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  const roomId = str(raw.roomId, '', 90)
+  const sessionId = str(raw.sessionId, '', 200)
+  const coordinatorUrl = str(raw.coordinatorUrl, '', 400).replace(/\/+$/, '')
+  if (!roomId || !sessionId || !coordinatorUrl) return null
+  const messages = Array.isArray(raw.messages)
+    ? raw.messages.map((m, i) => normalizeMessage(m, i + 1)).filter(Boolean).slice(-MAX_CACHE_MESSAGES)
+    : []
+  const pending = Array.isArray(raw.pending)
+    ? raw.pending.map(normalizeMessage).filter(Boolean).slice(-MAX_CACHE_MESSAGES)
+    : []
+  const outbox = Array.isArray(raw.outbox)
+    ? raw.outbox.map(normalizeOutboxItem).filter(Boolean).slice(-200)
+    : []
+  return {
+    roomId,
+    roomName: str(raw.roomName, '跨端群聊', 120),
+    coordinatorUrl,
+    coordinatorToken: str(raw.coordinatorToken, '', 256),
+    coordinatorNodeId: str(raw.coordinatorNodeId, '', 100),
+    coordinatorName: str(raw.coordinatorName, '节点', 80),
+    local: raw.local === true,
+    memberId: str(raw.memberId, '', 80),
+    nodeId: str(raw.nodeId, '', 100),
+    sessionId,
+    autoReply: raw.autoReply !== false,
+    lastSeq: Number.isInteger(raw.lastSeq) && raw.lastSeq >= 0 ? raw.lastSeq : 0,
+    totalMessages: Number.isInteger(raw.totalMessages) && raw.totalMessages >= 0 ? raw.totalMessages : messages.length,
+    joinedAt: str(raw.joinedAt, nowIso(), 60),
+    lastPollAt: str(raw.lastPollAt, '', 60),
+    lastError: str(raw.lastError, '', 500),
+    connected: raw.connected !== false,
+    members: Array.isArray(raw.members) ? raw.members.map(normalizeMemberSummary).filter(Boolean) : [],
+    messages,
+    pending,
+    outbox,
+  }
+}
+
 export function normalizeState(raw) {
   const source = raw && typeof raw === 'object' ? raw : {}
-  const state = {
+  const groups = Array.isArray(source.groups) ? source.groups.map(normalizeGroup).filter(Boolean) : []
+  const bindings = Array.isArray(source.bindings) ? source.bindings.map(normalizeBinding).filter(Boolean) : []
+  return {
     version: STATE_VERSION,
     nodeId: str(source.nodeId, crypto.randomUUID(), 100),
     createdAt: str(source.createdAt, nowIso(), 60),
     config: normalizeConfig(source.config),
     peers: Array.isArray(source.peers) ? source.peers.map(normalizePeer).filter(Boolean) : [],
-    groups: Array.isArray(source.groups) ? source.groups.map(normalizeGroup).filter(Boolean) : [],
+    groups,
+    bindings,
   }
-  let repaired = false
-  for (const group of state.groups) {
-    const round = group.activeRound
-    if (!round || round.status !== 'running') continue
-    repaired = true
-    round.status = 'error'
-    round.error = '宿主进程已重启，本轮群聊中断。可重新发送。'
-    round.completedAt = nowIso()
-    for (const response of round.responses) {
-      if (response.status === 'pending' || response.status === 'running') {
-        response.status = 'error'
-        response.error = '宿主进程已重启，本轮已中断'
-        response.completedAt = round.completedAt
-      }
-    }
-  }
-  return { state, repaired }
 }
 
 export function loadState(file) {
-  let parsed = null
+  let text = ''
   try {
-    parsed = JSON.parse(fs.readFileSync(file, 'utf8'))
-  } catch {
-    parsed = null
+    text = fs.readFileSync(file, 'utf8')
+  } catch (error) {
+    if (error?.code === 'ENOENT') return { state: normalizeState(null), fresh: true, migrated: false }
+    return { state: normalizeState(null), fresh: false, migrated: false, error: `读取状态文件失败：${String(error?.message || error)}` }
   }
-  const { state, repaired } = normalizeState(parsed)
-  return { state, repaired, fresh: parsed === null }
+  let parsed
+  try {
+    parsed = JSON.parse(text)
+  } catch (error) {
+    try { fs.copyFileSync(file, `${file}.corrupt.bak`) } catch { /* best effort */ }
+    return { state: normalizeState(null), fresh: false, migrated: false, error: `状态文件不是合法 JSON，已备份为 .corrupt.bak，未覆盖原文件：${String(error?.message || error)}` }
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    try { fs.copyFileSync(file, `${file}.corrupt.bak`) } catch { /* best effort */ }
+    return { state: normalizeState(null), fresh: false, migrated: false, error: '状态文件格式无效，已备份为 .corrupt.bak，未覆盖原文件' }
+  }
+  const legacy = parsed.version !== STATE_VERSION
+  if (legacy) {
+    // v1 stored prompt-broadcast groups without live bindings. Keep a backup,
+    // preserve node settings/peers, and let the user create live rooms afresh.
+    try { fs.copyFileSync(file, `${file}.v1.bak`) } catch { /* best effort */ }
+    parsed.groups = []
+    parsed.bindings = []
+  }
+  const state = normalizeState(parsed)
+  return { state, fresh: false, migrated: legacy }
 }
 
 export function trimState(state) {
   for (const group of state.groups) {
-    if (group.messages.length > MAX_GROUP_MESSAGES) {
-      group.messages = group.messages.slice(-MAX_GROUP_MESSAGES)
-    }
+    if (group.messages.length > MAX_ROOM_MESSAGES) group.messages = group.messages.slice(-MAX_ROOM_MESSAGES)
+  }
+  for (const binding of state.bindings) {
+    if (binding.messages.length > MAX_CACHE_MESSAGES) binding.messages = binding.messages.slice(-MAX_CACHE_MESSAGES)
+    if (binding.pending.length > MAX_CACHE_MESSAGES) binding.pending = binding.pending.slice(-MAX_CACHE_MESSAGES)
+    if (binding.outbox.length > 200) binding.outbox = binding.outbox.slice(-200)
   }
   return state
 }
@@ -212,7 +268,7 @@ export function saveState(file, state) {
   try {
     fs.writeFileSync(tmp, body, { encoding: 'utf8', mode: 0o600 })
     fs.renameSync(tmp, file)
-  } catch (error) {
+  } catch {
     try { fs.rmSync(tmp, { force: true }) } catch { /* best effort */ }
     fs.writeFileSync(file, body, { encoding: 'utf8', mode: 0o600 })
   }

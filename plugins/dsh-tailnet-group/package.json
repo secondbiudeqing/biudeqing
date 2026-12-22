@@ -1,8 +1,8 @@
 {
   "name": "dsh-tailnet-group",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": false,
-  "description": "通过 Tailscale 把多台设备上的 DSH 对话拉入同一个群聊，并按顺序或并行收集各成员回复；提供设置页与 tailnet_group 工具。",
+  "description": "通过 Tailscale 把多台设备上的 DSH 对话实时接入同一个共享群聊：对话仍留在各自设备的原工作区和工具环境里，消息与上下文实时同步；提供设置页、对话内群聊坞和 tailnet_group 工具。",
   "license": "MIT",
   "author": "secondbiudeqing",
   "repository": {

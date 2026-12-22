@@ -1,32 +1,38 @@
 /**
- * TailnetGroupService: the single implementation used by the settings UI, the
- * tailnet peer API, and the `tailnet_group` agent tool.
+ * TailnetGroupService v2 — live room bridge.
+ *
+ * Each DSH conversation stays in its own device/workspace/runtime. A room is a
+ * shared, ordered message log hosted by one coordinator node. Every member node
+ * keeps a local binding for its own session, forwards that session's human
+ * messages and final assistant replies to the room, polls for new room messages,
+ * and injects remote messages into the local session (human messages may wake
+ * the local agent; assistant messages are context only).
  */
 import crypto from 'node:crypto'
 import http from 'node:http'
 import os from 'node:os'
 import {
+  MAX_CACHE_MESSAGES,
+  MAX_GROUP_MEMBERS,
+  MAX_ROOM_MESSAGES,
   loadState,
   newId,
   newToken,
   normalizeConfig,
+  normalizeMemberSummary,
+  normalizeMessage,
   nowIso,
   saveState,
   trimState,
 } from './store.js'
-import {
-  buildGroupContext,
-  buildMemberPrompt,
-  extractText,
-  pickFinalReply,
-  truncateText,
-} from './prompt.js'
+import { extractText, truncateText } from './prompt.js'
 import { discoverTailscale, localTailscaleIps } from './tailnet.js'
 
-export const PROTOCOL_VERSION = 1
+export const PROTOCOL_VERSION = 2
 export const SERVICE_TAG = 'dsh-tailnet-group'
 const MAX_BODY_BYTES = 1024 * 1024
-const MAX_MEMBERS = 24
+const RELAY_PREFIX = 'tn-room-'
+const CONTEXT_PREFIX = 'tnctx-'
 
 export class ServiceError extends Error {
   constructor(status, code, message) {
@@ -41,60 +47,31 @@ function jsonClone(value) {
   return JSON.parse(JSON.stringify(value))
 }
 
-function sleep(ms, signal) {
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(signal.reason ?? new DOMException('Aborted', 'AbortError'))
-      return
-    }
-    const timer = setTimeout(() => {
-      signal?.removeEventListener('abort', onAbort)
-      resolve()
-    }, ms)
-    const onAbort = () => {
-      clearTimeout(timer)
-      reject(signal?.reason ?? new DOMException('Aborted', 'AbortError'))
-    }
-    signal?.addEventListener('abort', onAbort, { once: true })
-  })
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
 function errorMessage(error) {
   const message = String(error?.message || error || '未知错误')
-  return message.length > 500 ? `${message.slice(0, 497)}…` : message
+  return message.length > 600 ? `${message.slice(0, 597)}…` : message
 }
 
 function normalizePeerUrl(value) {
   let url
-  try {
-    url = new URL(String(value || '').trim())
-  } catch {
+  try { url = new URL(String(value || '').trim()) } catch {
     throw new ServiceError(400, 'bad-url', '节点地址不是合法的 URL')
   }
   if (url.protocol !== 'http:' && url.protocol !== 'https:') {
     throw new ServiceError(400, 'bad-url', '节点地址需以 http:// 或 https:// 开头')
   }
-  if (url.username || url.password) {
-    throw new ServiceError(400, 'bad-url', '节点地址中请勿包含用户名或口令，口令写在单独的输入框')
-  }
-  if (url.search || url.hash) {
-    throw new ServiceError(400, 'bad-url', '节点地址请只填写协议、主机和端口')
-  }
+  if (url.username || url.password) throw new ServiceError(400, 'bad-url', '节点地址中请勿包含用户名或口令，口令写在单独的输入框')
+  if (url.search || url.hash) throw new ServiceError(400, 'bad-url', '节点地址请只填写协议、主机和端口')
   return url.origin
-}
-
-function normalizeMode(value) {
-  return value === 'parallel' ? 'parallel' : 'sequential'
-}
-
-function normalizeNodeKey(value) {
-  return String(value || '').trim()
 }
 
 function validHost(value) {
   const host = String(value || '').trim()
-  if (!host || host.length > 120) return false
-  return /^[A-Za-z0-9._:\-\[\]]+$/.test(host)
+  return !!host && host.length <= 120 && /^[A-Za-z0-9._:\-\[\]]+$/.test(host)
 }
 
 function readBody(req, limit = MAX_BODY_BYTES) {
@@ -143,14 +120,20 @@ function tokenMatches(provided, expected) {
   try { return crypto.timingSafeEqual(a, b) } catch { return false }
 }
 
+function messageFromRaw(raw, seq) {
+  const m = normalizeMessage(raw, seq)
+  return m
+}
+
 export class TailnetGroupService {
   constructor(options) {
     if (!options?.sessionController) throw new Error('TailnetGroupService requires sessionController')
     this.sessionController = options.sessionController
+    this.agents = options.agents ?? null
     this.sessionQuery = options.sessionQuery ?? null
     this.dataFile = options.dataFile
     if (!this.dataFile) throw new Error('TailnetGroupService requires dataFile')
-    this.version = options.version || '1.0.0'
+    this.version = options.version || '2.0.0'
     this.fetchImpl = options.fetchImpl || globalThis.fetch
     this.discoverImpl = options.discoverImpl || discoverTailscale
     this.logger = options.logger || console
@@ -160,8 +143,11 @@ export class TailnetGroupService {
     this.initError = ''
     this.lastDiscovery = null
     this.controllers = new Set()
-    this.roundControllers = new Map()
-    this.rounds = new Set()
+    this.pollTimer = null
+    this.polling = new Set()
+    this.outboxChains = new Map()
+    this.outboxRunning = new Set()
+    this.pendingAssistant = new Map()
     this.ready = Promise.resolve()
   }
 
@@ -175,26 +161,31 @@ export class TailnetGroupService {
 
   async #init() {
     const loaded = loadState(this.dataFile)
+    if (loaded.error) {
+      this.initError = loaded.error
+      this.state = null
+      return
+    }
     this.state = loaded.state
-    if (loaded.fresh || loaded.repaired) this.#save()
+    if (loaded.fresh || loaded.migrated) this.#save()
     await this.#startListener()
+    this.#startPolling()
   }
 
   #save() {
-    try {
-      saveState(this.dataFile, trimState(this.state))
-    } catch (error) {
+    try { saveState(this.dataFile, trimState(this.state)) } catch (error) {
       this.logger?.warn?.('[dsh-tailnet-group] 保存状态失败：' + errorMessage(error))
     }
   }
 
   dispose() {
     this.disposed = true
+    if (this.pollTimer) { clearInterval(this.pollTimer); this.pollTimer = null }
     for (const controller of this.controllers) {
       try { controller.abort(new Error('plugin disposed')) } catch { /* ignore */ }
     }
     this.controllers.clear()
-    this.roundControllers.clear()
+    this.pendingAssistant.clear()
     const server = this.listener.server
     this.listener = { ...this.listener, server: null, running: false }
     if (server) {
@@ -207,30 +198,19 @@ export class TailnetGroupService {
     await this.#stopListener()
     if (this.disposed) return
     const { listenHost, listenPort, requestTimeoutSec } = this.state.config
-    const server = http.createServer((req, res) => {
-      void this.#handlePeerHttp(req, res)
-    })
+    const server = http.createServer((req, res) => { void this.#handlePeerHttp(req, res) })
     server.requestTimeout = Math.max(300000, requestTimeoutSec * 1000 + 30000)
     server.headersTimeout = 30000
     server.keepAliveTimeout = 5000
     try {
       await new Promise((resolve, reject) => {
-        const onError = (error) => {
-          server.off('listening', onListening)
-          reject(error)
-        }
-        const onListening = () => {
-          server.off('error', onError)
-          resolve()
-        }
+        const onError = (error) => { server.off('listening', onListening); reject(error) }
+        const onListening = () => { server.off('error', onError); resolve() }
         server.once('error', onError)
         server.once('listening', onListening)
         server.listen(listenPort, listenHost)
       })
-      if (this.disposed) {
-        try { server.close() } catch { /* ignore */ }
-        return
-      }
+      if (this.disposed) { try { server.close() } catch { /* ignore */ } ; return }
       this.listener = { server, running: true, error: '', host: listenHost, port: listenPort }
     } catch (error) {
       try { server.close() } catch { /* ignore */ }
@@ -243,7 +223,10 @@ export class TailnetGroupService {
 
   async #stopListener() {
     const server = this.listener.server
-    this.listener = { server: null, running: false, error: '', host: this.state?.config?.listenHost || '', port: this.state?.config?.listenPort || 0 }
+    this.listener = {
+      server: null, running: false, error: '',
+      host: this.state?.config?.listenHost || '', port: this.state?.config?.listenPort || 0,
+    }
     if (!server) return
     await new Promise((resolve) => {
       let done = false
@@ -258,9 +241,7 @@ export class TailnetGroupService {
   #signalWithTimeout(external, timeoutMs) {
     const controller = new AbortController()
     let timedOut = false
-    const onAbort = () => {
-      try { controller.abort(external?.reason ?? new Error('cancelled')) } catch { /* ignore */ }
-    }
+    const onAbort = () => { try { controller.abort(external?.reason ?? new Error('cancelled')) } catch { /* ignore */ } }
     if (external) {
       if (external.aborted) onAbort()
       else external.addEventListener('abort', onAbort, { once: true })
@@ -273,10 +254,7 @@ export class TailnetGroupService {
     return {
       signal: controller.signal,
       didTimeout: () => timedOut,
-      cleanup: () => {
-        clearTimeout(timer)
-        external?.removeEventListener('abort', onAbort)
-      },
+      cleanup: () => { clearTimeout(timer); external?.removeEventListener('abort', onAbort) },
     }
   }
 
@@ -292,9 +270,7 @@ export class TailnetGroupService {
       listenPort: input.listenPort !== undefined ? Number(input.listenPort) : current.listenPort,
       advertiseHost: input.advertiseHost !== undefined ? String(input.advertiseHost).trim() : current.advertiseHost,
       token: input.token !== undefined ? String(input.token).trim() : current.token,
-      requestTimeoutSec: input.requestTimeoutSec !== undefined
-        ? Number(input.requestTimeoutSec)
-        : current.requestTimeoutSec,
+      requestTimeoutSec: input.requestTimeoutSec !== undefined ? Number(input.requestTimeoutSec) : current.requestTimeoutSec,
     }
     if (!candidate.name) throw new ServiceError(400, 'bad-config', '节点名称不能为空')
     if (candidate.name.length > 80) throw new ServiceError(400, 'bad-config', '节点名称不要超过 80 个字符')
@@ -313,11 +289,13 @@ export class TailnetGroupService {
     const next = normalizeConfig(candidate)
     const restart = next.listenHost !== current.listenHost || next.listenPort !== current.listenPort
     this.state.config = next
+    const url = this.#nodeUrls()[0]
+    for (const binding of this.state.bindings) {
+      if (binding.local) binding.coordinatorUrl = url
+    }
     this.#save()
     if (restart && !this.disposed) await this.#startListener()
-    else if (this.listener.server) {
-      this.listener.server.requestTimeout = Math.max(300000, next.requestTimeoutSec * 1000 + 30000)
-    }
+    else if (this.listener.server) this.listener.server.requestTimeout = Math.max(300000, next.requestTimeoutSec * 1000 + 30000)
     return this.publicState()
   }
 
@@ -334,61 +312,28 @@ export class TailnetGroupService {
 
   #publicPeer(peer) {
     return {
-      id: peer.id,
-      name: peer.name,
-      url: peer.url,
-      hasCustomToken: !!peer.token,
-      nodeId: peer.nodeId || '',
-      lastTest: peer.lastTest || null,
+      id: peer.id, name: peer.name, url: peer.url, hasCustomToken: !!peer.token,
+      nodeId: peer.nodeId || '', lastTest: peer.lastTest || null,
     }
   }
 
   #groupSummary(group) {
+    const last = group.messages[group.messages.length - 1]
     return {
-      id: group.id,
-      name: group.name,
-      createdAt: group.createdAt,
-      updatedAt: group.updatedAt,
-      mode: group.mode,
-      memberCount: group.members.length,
+      id: group.id, name: group.name, createdAt: group.createdAt, updatedAt: group.updatedAt,
+      autoReply: group.autoReply !== false, seq: group.seq, memberCount: group.members.length,
       members: group.members.map((m) => ({
-        id: m.id,
-        title: m.title,
-        nodeName: m.nodeName,
-        nodeKey: m.nodeKey,
-        sessionId: m.sessionId,
-        cwd: m.cwd,
+        id: m.id, title: m.title, nodeName: m.nodeName, nodeKey: m.nodeKey, sessionId: m.sessionId, cwd: m.cwd,
       })),
       messageCount: group.messages.length,
-      activeRound: group.activeRound
-        ? {
-            id: group.activeRound.id,
-            status: group.activeRound.status,
-            mode: group.activeRound.mode,
-            startedAt: group.activeRound.startedAt,
-            completedAt: group.activeRound.completedAt || '',
-            cancelled: group.activeRound.cancelled === true,
-            error: group.activeRound.error || '',
-            responses: group.activeRound.responses.map((r) => ({
-              memberId: r.memberId,
-              memberName: r.memberName,
-              nodeName: r.nodeName,
-              status: r.status,
-              error: r.error,
-              messageId: r.messageId,
-            })),
-          }
-        : null,
+      lastMessageAt: last ? last.ts : '',
+      lastMessagePreview: last ? truncateText(last.text.replace(/\s+/g, ' ').trim(), 140) : '',
     }
   }
 
   publicState(includeSecret = true) {
-    if (!this.state) {
-      return {
-        ready: false,
-        error: this.initError || '正在初始化',
-        now: nowIso(),
-      }
+    if (!this.state || !this.state.config) {
+      return { ready: false, error: this.initError || '正在初始化', now: nowIso() }
     }
     const localIps = localTailscaleIps()
     return {
@@ -397,14 +342,11 @@ export class TailnetGroupService {
       version: this.version,
       now: nowIso(),
       node: {
-        id: this.state.nodeId,
-        name: this.state.config.name,
-        hostname: os.hostname(),
-        version: this.version,
+        id: this.state.nodeId, name: this.state.config.name,
+        hostname: os.hostname(), version: this.version,
       },
       listener: {
-        running: this.listener.running === true,
-        error: this.listener.error || '',
+        running: this.listener.running === true, error: this.listener.error || '',
         host: this.listener.host || this.state.config.listenHost,
         port: this.listener.port || this.state.config.listenPort,
       },
@@ -417,30 +359,25 @@ export class TailnetGroupService {
       config: includeSecret
         ? { ...this.state.config }
         : {
-            name: this.state.config.name,
-            listenHost: this.state.config.listenHost,
-            listenPort: this.state.config.listenPort,
-            advertiseHost: this.state.config.advertiseHost,
-            requestTimeoutSec: this.state.config.requestTimeoutSec,
-            tokenSet: !!this.state.config.token,
+            name: this.state.config.name, listenHost: this.state.config.listenHost,
+            listenPort: this.state.config.listenPort, advertiseHost: this.state.config.advertiseHost,
+            requestTimeoutSec: this.state.config.requestTimeoutSec, tokenSet: !!this.state.config.token,
           },
       peers: this.state.peers.map((p) => this.#publicPeer(p)),
       groups: this.state.groups.map((g) => this.#groupSummary(g)),
+      bindingCount: this.state.bindings.length,
     }
   }
 
   getGroupDetail(id) {
-    const group = this.#group(id)
-    return jsonClone(group)
+    return jsonClone(this.#group(id))
   }
 
   // ── Peer discovery / management ───────────────────────────────────
 
   async discover() {
     await this.ready
-    const result = await this.discoverImpl({
-      port: this.state.config.listenPort,
-    })
+    const result = await this.discoverImpl({ port: this.state.config.listenPort })
     this.lastDiscovery = result
     return result
   }
@@ -456,8 +393,7 @@ export class TailnetGroupService {
         response = await this.fetchImpl(`${peer.url}${endpoint}`, {
           method,
           headers: {
-            Authorization: `Bearer ${token}`,
-            Accept: 'application/json',
+            Authorization: `Bearer ${token}`, Accept: 'application/json',
             ...(options.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
           },
           ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
@@ -473,22 +409,15 @@ export class TailnetGroupService {
       let data = null
       try { data = text ? JSON.parse(text) : null } catch { data = null }
       if (!response.ok) {
-        if (response.status === 401 || response.status === 403) {
-          throw new ServiceError(502, 'peer-auth', `节点「${peer.name}」鉴权失败：请确认两端集群口令一致`)
-        }
+        if (response.status === 401 || response.status === 403) throw new ServiceError(502, 'peer-auth', `节点「${peer.name}」鉴权失败：请确认两端集群口令一致`)
         const detail = data?.error ? `：${truncateText(String(data.error), 200)}` : ''
-        throw new ServiceError(502, 'peer-http', `节点「${peer.name}」返回 HTTP ${response.status}${detail}`)
+        const err = new ServiceError(502, 'peer-http', `节点「${peer.name}」返回 HTTP ${response.status}${detail}`)
+        err.peerStatus = response.status
+        throw err
       }
-      if (!data || typeof data !== 'object') {
-        throw new ServiceError(502, 'peer-protocol', `节点「${peer.name}」返回了无法识别的数据，请确认已安装本插件`)
-      }
-      if (data.ok !== true) {
-        if (options.allowFailure) return data
-        throw new ServiceError(502, 'peer-error', String(data.error || `节点「${peer.name}」返回失败`))
-      }
-      if (data.service && data.service !== SERVICE_TAG) {
-        throw new ServiceError(502, 'peer-protocol', `节点「${peer.name}」不是跨端群聊插件服务`)
-      }
+      if (!data || typeof data !== 'object') throw new ServiceError(502, 'peer-protocol', `节点「${peer.name}」返回了无法识别的数据，请确认已安装本插件`)
+      if (data.ok !== true) throw new ServiceError(502, 'peer-error', String(data.error || `节点「${peer.name}」返回失败`))
+      if (data.service && data.service !== SERVICE_TAG) throw new ServiceError(502, 'peer-protocol', `节点「${peer.name}」不是跨端群聊插件服务`)
       return data
     } finally {
       combined.cleanup()
@@ -500,29 +429,25 @@ export class TailnetGroupService {
     const body = input && typeof input === 'object' ? input : {}
     const url = normalizePeerUrl(body.url)
     const explicitToken = body.token !== undefined ? String(body.token).trim() : ''
-    if (explicitToken && (explicitToken.length < 8 || explicitToken.length > 256)) {
-      throw new ServiceError(400, 'bad-token', '节点口令长度需为 8–256 个字符')
-    }
+    if (explicitToken && (explicitToken.length < 8 || explicitToken.length > 256)) throw new ServiceError(400, 'bad-token', '节点口令长度需为 8–256 个字符')
     const existing = this.state.peers.find((p) => p.url === url)
     const draftPeer = {
       id: existing?.id || newId('peer'),
       name: String(body.name || existing?.name || 'DSH 节点').trim().slice(0, 80) || 'DSH 节点',
-      url,
-      token: explicitToken,
+      url, token: explicitToken,
     }
     let ping
-    try {
-      ping = await this.#peerFetch(draftPeer, '/v1/ping', { timeoutMs: 8000 })
-    } catch (error) {
+    try { ping = await this.#peerFetch(draftPeer, '/v1/ping', { timeoutMs: 8000 }) } catch (error) {
       throw new ServiceError(502, 'peer-test-failed', errorMessage(error) || '节点连通性测试失败')
+    }
+    if (Number(ping.protocol) < PROTOCOL_VERSION) {
+      throw new ServiceError(502, 'peer-version', `节点「${ping.name || draftPeer.name}」的插件版本较旧，请先升级到 2.0.0 再添加`)
     }
     const at = nowIso()
     const peer = {
       id: draftPeer.id,
       name: String(body.name || ping.name || existing?.name || 'DSH 节点').trim().slice(0, 80) || 'DSH 节点',
-      url,
-      token: explicitToken,
-      nodeId: String(ping.nodeId || ''),
+      url, token: explicitToken, nodeId: String(ping.nodeId || ''),
       lastTest: { ok: true, at, message: '连接成功' },
     }
     if (existing) Object.assign(existing, peer)
@@ -535,9 +460,7 @@ export class TailnetGroupService {
     await this.ready
     const peer = this.#peer(id)
     const used = this.state.groups.filter((g) => g.members.some((m) => m.nodeKey === peer.id)).length
-    if (used > 0) {
-      throw new ServiceError(409, 'peer-in-use', `节点「${peer.name}」仍被 ${used} 个群聊使用，请先移除相关成员`)
-    }
+    if (used > 0) throw new ServiceError(409, 'peer-in-use', `节点「${peer.name}」仍被 ${used} 个群聊使用，请先移除相关成员`)
     this.state.peers = this.state.peers.filter((p) => p.id !== peer.id)
     this.#save()
     return { removed: peer.id }
@@ -549,10 +472,12 @@ export class TailnetGroupService {
     const at = nowIso()
     try {
       const ping = await this.#peerFetch(peer, '/v1/ping', { timeoutMs: 7000 })
-      peer.lastTest = { ok: true, at, message: '连接成功' }
+      const old = Number(ping.protocol) < PROTOCOL_VERSION
+      const message = old ? '对端插件版本较旧，请升级到 2.0.0' : '连接成功'
+      peer.lastTest = { ok: !old, at, message }
       if (ping.nodeId) peer.nodeId = String(ping.nodeId)
       this.#save()
-      return { online: true, message: '连接成功', peer: this.#publicPeer(peer) }
+      return { online: !old, message, peer: this.#publicPeer(peer) }
     } catch (error) {
       const message = errorMessage(error)
       peer.lastTest = { ok: false, at, message }
@@ -561,20 +486,16 @@ export class TailnetGroupService {
     }
   }
 
-  // ── Local DSH session bridge ──────────────────────────────────────
+  // ── Local DSH session listing ─────────────────────────────────────
 
   async #listLocalSessions() {
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), 15000)
     timer.unref?.()
     let result
-    try {
-      result = await this.sessionController.list({}, controller.signal)
-    } catch (error) {
+    try { result = await this.sessionController.list({}, controller.signal) } catch (error) {
       throw new ServiceError(502, 'sessions-failed', `读取本机对话列表失败：${errorMessage(error)}`)
-    } finally {
-      clearTimeout(timer)
-    }
+    } finally { clearTimeout(timer) }
     const items = Array.isArray(result?.items) ? result.items : []
     const rows = []
     for (const item of items) {
@@ -582,12 +503,9 @@ export class TailnetGroupService {
       const projections = item.projections?.values || {}
       const rawTitle = typeof projections.title === 'string' ? projections.title.trim() : ''
       rows.push({
-        sessionId: String(item.sessionId || ''),
-        title: rawTitle || '',
+        sessionId: String(item.sessionId || ''), title: rawTitle,
         cwd: typeof item.cwd === 'string' ? item.cwd : '',
-        updatedAt: Number(item.updatedAt) || 0,
-        running: item.running === true,
-        blank: false,
+        updatedAt: Number(item.updatedAt) || 0, running: item.running === true, blank: false,
       })
     }
     const missing = rows.filter((row) => !row.title && this.sessionQuery?.readTitle).slice(0, 30)
@@ -597,192 +515,33 @@ export class TailnetGroupService {
         if (snapshot && typeof snapshot.title === 'string') row.title = snapshot.title.trim()
       } catch { /* keep fallback */ }
     }))
-    return rows
-      .filter((row) => row.sessionId)
+    return rows.filter((row) => row.sessionId)
       .map((row) => ({ ...row, title: row.title || '未命名对话' }))
       .sort((a, b) => b.updatedAt - a.updatedAt)
       .slice(0, 150)
   }
 
-  async #localHistory(sessionId, limit = 12) {
-    const maxMessages = Math.max(1, Math.min(100, Math.trunc(Number(limit)) || 12))
-    let result
-    const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), 20000)
-    timer.unref?.()
+  async listSessions(nodeKey) {
+    await this.ready
+    const key = String(nodeKey || '').trim() || 'local'
+    if (key === 'local') return { items: await this.#listLocalSessions(), nodeKey: 'local' }
+    const peer = this.#peer(key)
     try {
-      result = await this.sessionController.events({
-        address: { kind: 'session', sessionId },
-        maxMessages,
-      }, controller.signal)
+      const data = await this.#peerFetch(peer, '/v1/sessions', { timeoutMs: 20000 })
+      const items = Array.isArray(data.items) ? data.items : []
+      return {
+        items: items.map((item) => ({
+          sessionId: String(item.sessionId || ''), title: String(item.title || '未命名对话'),
+          cwd: String(item.cwd || ''), updatedAt: Number(item.updatedAt) || 0, running: item.running === true,
+        })).filter((item) => item.sessionId),
+        nodeKey: peer.id,
+      }
     } catch (error) {
-      throw new ServiceError(502, 'history-failed', `读取对话历史失败：${errorMessage(error)}`)
-    } finally {
-      clearTimeout(timer)
-    }
-    const records = Array.isArray(result?.records) ? result.records : []
-    const out = []
-    for (const record of records) {
-      const event = record?.event ?? record
-      if (!event || typeof event !== 'object') continue
-      if (event.type === 'user/message') {
-        if (event.data?.source?.kind !== 'user') continue
-        const text = extractText(event.data?.content)
-        if (text) out.push({ role: 'user', text, time: Number(event.time) || 0, seq: Number(event.seq) || 0 })
-      } else if (event.type === 'assistant/message') {
-        if (event.data?.interrupted === true) continue
-        const text = extractText(event.data?.message?.content)
-        if (text) out.push({ role: 'assistant', text, time: Number(event.time) || 0, seq: Number(event.seq) || 0 })
-      }
-    }
-    return out.slice(-maxMessages)
-  }
-
-  /**
-   * Prefer the assistant text committed after our exact rpcId-tagged user message.
-   * Falls back to the wait() output when the recent history window cannot prove
-   * which turn produced it (for example after heavy compaction).
-   */
-  async #replyForRequest(sessionId, requestId, waitedRecords, signal) {
-    try {
-      const result = await this.sessionController.events({
-        address: { kind: 'session', sessionId },
-        maxMessages: 100,
-      }, signal)
-      const events = (result?.records || []).map((record) => record?.event ?? record).filter(Boolean)
-      let start = -1
-      for (let i = events.length - 1; i >= 0; i--) {
-        const event = events[i]
-        if (event.type === 'user/message' && event.data?.source?.rpcId === requestId) {
-          start = i
-          break
-        }
-      }
-      if (start < 0) return pickFinalReply(waitedRecords)
-      let reply = ''
-      for (let i = start + 1; i < events.length; i++) {
-        const event = events[i]
-        if (event.type === 'user/message' && event.data?.source?.kind === 'user') break
-        if (event.type !== 'assistant/message' || event.data?.interrupted === true) continue
-        const text = extractText(event.data?.message?.content)
-        if (text) reply = text
-      }
-      return reply
-    } catch {
-      return pickFinalReply(waitedRecords)
+      throw new ServiceError(error.status || 502, error.code || 'sessions-failed', errorMessage(error))
     }
   }
 
-  #remoteErrorText(error) {
-    const code = typeof error?.code === 'string' ? error.code : ''
-    const message = errorMessage(error)
-    if (code === 'session/not-found') return '目标对话不存在，可能已被删除或移动'
-    if (code === 'session/agent-busy' || code === 'session/writer-held') return '目标对话正忙或被占用，请稍后重试'
-    return message
-  }
-
-  /**
-   * Ask one local DSH conversation a question and wait for the assistant's
-   * committed text reply. Returns a result object; does not throw for domain
-   * failures (busy, timeout, no output).
-   */
-  async askLocalSession({ sessionId, prompt, requestId, timeoutMs, signal }) {
-    if (!sessionId || typeof sessionId !== 'string') {
-      return { ok: false, code: 'bad-request', error: '缺少对话 ID' }
-    }
-    if (!prompt || typeof prompt !== 'string' || !prompt.trim()) {
-      return { ok: false, code: 'bad-request', error: '消息不能为空' }
-    }
-    const sc = this.sessionController
-    const total = Math.max(10000, Math.min(900000, Number(timeoutMs) || 240000))
-    const combined = this.#signalWithTimeout(signal, total + 5000)
-    const id = String(requestId || `tn-${crypto.randomUUID()}`)
-    try {
-      let before
-      try {
-        before = await sc.state({ sessionId }, combined.signal)
-      } catch (error) {
-        return { ok: false, code: 'not-found', error: this.#remoteErrorText(error) }
-      }
-      if (!before || typeof before !== 'object') {
-        return { ok: false, code: 'not-found', error: '目标对话不存在' }
-      }
-      if (before.running === true || (Array.isArray(before.queue) && before.queue.length > 0)) {
-        return { ok: false, code: 'busy', error: '目标对话正在运行，请等它当前轮结束后再发群聊消息' }
-      }
-      if (Array.isArray(before.pendingInput) && before.pendingInput.length > 0) {
-        return { ok: false, code: 'needs-input', error: '目标对话正在等待审批或人工回答，暂时不能自动回复' }
-      }
-      const cursor = Number.isInteger(before.cursor) ? before.cursor : -1
-      try {
-        await sc.prompt({
-          requestId: id,
-          sessionId,
-          mode: 'queue',
-          content: [{ type: 'text', text: prompt }],
-        }, combined.signal)
-      } catch (error) {
-        return { ok: false, code: 'prompt-failed', error: `发送消息到目标对话失败：${this.#remoteErrorText(error)}` }
-      }
-
-      const deadline = Date.now() + total
-      let idleRounds = 0
-      while (Date.now() < deadline) {
-        const budget = Math.max(100, Math.min(30000, deadline - Date.now()))
-        let waited
-        try {
-          waited = await sc.wait({
-            sessionId,
-            afterSeq: cursor,
-            timeoutMs: budget,
-            maxMessages: 100,
-          }, combined.signal)
-        } catch (error) {
-          if (signal?.aborted) return { ok: false, code: 'cancelled', error: '请求已取消' }
-          const code = typeof error?.code === 'string' ? error.code : ''
-          if (code === 'session/wait-timeout') {
-            if (Date.now() < deadline) continue
-            return { ok: false, code: 'timeout', error: `等待目标对话回复超时（${Math.round(total / 1000)} 秒）` }
-          }
-          return { ok: false, code: code === 'session/not-found' ? 'not-found' : 'wait-failed', error: this.#remoteErrorText(error) }
-        }
-        const records = waited?.output?.records
-        const reply = Array.isArray(records) && records.length
-          ? await this.#replyForRequest(sessionId, id, records, combined.signal)
-          : ''
-        if (reply) return { ok: true, reply, requestId: id }
-        if (waited?.reason === 'input-required') {
-          return { ok: false, code: 'needs-input', error: '目标对话需要人工处理（审批或提问），暂时无法自动回复' }
-        }
-        const state = waited?.state
-        if (state?.running === true) {
-          idleRounds = 0
-          continue
-        }
-        idleRounds += 1
-        const progressed = state && Number.isInteger(state.cursor) && state.cursor > cursor
-        if (progressed && idleRounds >= 4) {
-          return { ok: false, code: 'no-output', error: '目标对话没有产生文字回复（可能被拦截、中断，或只执行了工具）' }
-        }
-        if (!progressed && idleRounds >= 15) {
-          return { ok: false, code: 'not-started', error: '目标对话没有接收本轮消息，请确认该对话仍可用' }
-        }
-        await sleep(220, combined.signal)
-      }
-      if (combined.didTimeout()) {
-        return { ok: false, code: 'timeout', error: `等待目标对话回复超时（${Math.round(total / 1000)} 秒）` }
-      }
-      return { ok: false, code: signal?.aborted ? 'cancelled' : 'timeout', error: signal?.aborted ? '请求已取消' : '等待目标对话回复超时' }
-    } catch (error) {
-      if (signal?.aborted) return { ok: false, code: 'cancelled', error: '请求已取消' }
-      if (combined.didTimeout()) return { ok: false, code: 'timeout', error: `等待目标对话回复超时（${Math.round(total / 1000)} 秒）` }
-      return { ok: false, code: 'internal', error: errorMessage(error) }
-    } finally {
-      combined.cleanup()
-    }
-  }
-
-  // ── Node/session listing and history ──────────────────────────────
+  // ── Group / binding storage helpers ───────────────────────────────
 
   #peer(id) {
     const peer = this.state.peers.find((p) => p.id === id)
@@ -796,51 +555,76 @@ export class TailnetGroupService {
     return group
   }
 
-  async listSessions(nodeKey) {
-    await this.ready
-    const key = normalizeNodeKey(nodeKey) || 'local'
-    if (key === 'local') return { items: await this.#listLocalSessions(), nodeKey: 'local' }
-    const peer = this.#peer(key)
-    try {
-      const data = await this.#peerFetch(peer, '/v1/sessions', { timeoutMs: 20000 })
-      const items = Array.isArray(data.items) ? data.items : []
-      return {
-        items: items.map((item) => ({
-          sessionId: String(item.sessionId || ''),
-          title: String(item.title || '未命名对话'),
-          cwd: String(item.cwd || ''),
-          updatedAt: Number(item.updatedAt) || 0,
-          running: item.running === true,
-        })).filter((item) => item.sessionId),
-        nodeKey: peer.id,
-      }
-    } catch (error) {
-      throw new ServiceError(error.status || 502, error.code || 'sessions-failed', errorMessage(error))
+  #memberSummary(member) {
+    return {
+      id: member.id, sessionId: member.sessionId, title: member.title,
+      nodeName: member.nodeName, nodeId: member.nodeId || '', nodeKey: member.nodeKey || '',
     }
   }
 
-  async #historyForKey(nodeKey, sessionId, limit) {
-    if (nodeKey === 'local') return this.#localHistory(sessionId, limit)
-    const peer = this.#peer(nodeKey)
-    const data = await this.#peerFetch(
-      peer,
-      `/v1/sessions/${encodeURIComponent(sessionId)}/history?limit=${encodeURIComponent(String(limit))}`,
-      { timeoutMs: 25000 },
-    )
-    return Array.isArray(data.items) ? data.items : []
+  #bindingKey(roomId, sessionId) {
+    return `${roomId}::${sessionId}`
   }
 
-  // ── Group management ──────────────────────────────────────────────
+  #getBinding(roomId, sessionId) {
+    return this.state.bindings.find((b) => b.roomId === roomId && b.sessionId === sessionId)
+  }
+
+  #getBindingByKey(key) {
+    return this.state.bindings.find((b) => this.#bindingKey(b.roomId, b.sessionId) === key)
+  }
+
+  #localBindingsForSession(sessionId) {
+    return this.state.bindings.filter((b) => b.sessionId === sessionId)
+  }
+
+  #removeBinding(roomId, sessionId) {
+    const before = this.state.bindings.length
+    this.state.bindings = this.state.bindings.filter((b) => !(b.roomId === roomId && b.sessionId === sessionId))
+    return this.state.bindings.length !== before
+  }
+
+  #removeLocalBindingsForRoom(roomId) {
+    this.state.bindings = this.state.bindings.filter((b) => !(b.roomId === roomId && b.local === true))
+  }
+
+  #addLocalBinding(group, member) {
+    const existing = this.#getBinding(group.id, member.sessionId)
+    const binding = {
+      roomId: group.id,
+      roomName: group.name,
+      coordinatorUrl: this.#nodeUrls()[0],
+      coordinatorToken: '',
+      coordinatorNodeId: this.state.nodeId,
+      coordinatorName: this.state.config.name,
+      local: true,
+      memberId: member.id,
+      nodeId: member.nodeId || this.state.nodeId,
+      sessionId: member.sessionId,
+      autoReply: group.autoReply !== false,
+      lastSeq: group.seq,
+      totalMessages: group.messages.length,
+      joinedAt: nowIso(),
+      lastPollAt: '',
+      lastError: '',
+      connected: true,
+      members: group.members.map((m) => this.#memberSummary(m)),
+      messages: jsonClone(group.messages.slice(-MAX_CACHE_MESSAGES)),
+      pending: [],
+      outbox: [],
+    }
+    if (existing) Object.assign(existing, binding)
+    else this.state.bindings.push(binding)
+    return binding
+  }
 
   #normalizeMembersInput(members) {
-    if (!Array.isArray(members) || members.length === 0) {
-      throw new ServiceError(400, 'no-members', '至少选择一个对话加入群聊')
-    }
-    if (members.length > MAX_MEMBERS) throw new ServiceError(400, 'too-many-members', `一个群聊最多 ${MAX_MEMBERS} 个成员`)
+    if (!Array.isArray(members) || members.length === 0) throw new ServiceError(400, 'no-members', '至少选择一个对话加入群聊')
+    if (members.length > MAX_GROUP_MEMBERS) throw new ServiceError(400, 'too-many-members', `一个群聊最多 ${MAX_GROUP_MEMBERS} 个成员`)
     const out = []
     const seen = new Set()
     for (const raw of members) {
-      const nodeKey = normalizeNodeKey(raw?.nodeKey || raw?.node)
+      const nodeKey = String(raw?.nodeKey || raw?.node || '').trim()
       const sessionId = String(raw?.sessionId || '').trim()
       if (!nodeKey || !sessionId) throw new ServiceError(400, 'bad-member', '成员需包含节点和对话 ID')
       if (nodeKey !== 'local' && !this.state.peers.some((p) => p.id === nodeKey)) {
@@ -865,9 +649,7 @@ export class TailnetGroupService {
     const localName = this.state.config.name
     return inputs.map((input) => {
       const info = sessionMaps.get(input.nodeKey)?.get(input.sessionId)
-      if (!info) {
-        throw new ServiceError(404, 'session-not-found', '所选对话已不存在，请刷新对话列表后重试')
-      }
+      if (!info) throw new ServiceError(404, 'session-not-found', '所选对话已不存在，请刷新对话列表后重试')
       const peer = input.nodeKey === 'local' ? null : this.#peer(input.nodeKey)
       return {
         id: newId('member'),
@@ -882,104 +664,118 @@ export class TailnetGroupService {
     })
   }
 
-  async #importHistory(group, members, limit) {
-    const warnings = []
-    const outcomes = await Promise.all(members.map(async (member) => {
-      try {
-        const items = await this.#historyForKey(member.nodeKey, member.sessionId, limit)
-        return { member, items }
-      } catch (error) {
-        return { member, error }
-      }
-    }))
-    for (const outcome of outcomes) {
-      const { member } = outcome
-      if (outcome.error) {
-        warnings.push(`未能导入「${member.title}」的历史：${errorMessage(outcome.error)}`)
-        continue
-      }
-      for (const item of outcome.items || []) {
-        if (!item || !['user', 'assistant'].includes(item.role) || !item.text) continue
-        const timeNum = Number(item.time)
-        const ts = Number.isFinite(timeNum) && timeNum > 0 ? new Date(timeNum).toISOString() : nowIso()
-        group.messages.push({
-          id: newId('msg'),
-          role: item.role,
-          text: truncateText(String(item.text), 2500),
-          ts,
-          imported: true,
-          memberId: member.id,
-          memberName: member.title,
-          nodeName: member.nodeName,
-        })
-      }
+  #joinBody(group, member) {
+    return {
+      roomId: group.id,
+      roomName: group.name,
+      coordinatorUrl: this.#nodeUrls()[0],
+      coordinatorToken: this.state.config.token,
+      coordinatorNodeId: this.state.nodeId,
+      coordinatorName: this.state.config.name,
+      memberId: member.id,
+      sessionId: member.sessionId,
+      nodeId: member.nodeId || '',
+      autoReply: group.autoReply !== false,
+      lastSeq: group.seq,
+      totalMessages: group.messages.length,
+      joinedAt: nowIso(),
+      members: group.members.map((m) => this.#memberSummary(m)),
+      recentMessages: jsonClone(group.messages.slice(-Math.min(30, MAX_CACHE_MESSAGES))),
     }
-    if (group.messages.length > 3000) group.messages = group.messages.slice(-3000)
-    return warnings
   }
+
+  async #joinRemoteMember(group, member) {
+    const peer = this.#peer(member.nodeKey)
+    await this.#peerFetch(peer, '/v1/rooms/join', { method: 'POST', body: this.#joinBody(group, member), timeoutMs: 15000 })
+  }
+
+  async #leaveRemoteMember(group, member) {
+    try {
+      const peer = this.#peer(member.nodeKey)
+      await this.#peerFetch(peer, '/v1/rooms/leave', { method: 'POST', body: { roomId: group.id, sessionId: member.sessionId }, timeoutMs: 8000 })
+    } catch { /* offline peers clean up through their own poll 404 */ }
+  }
+
+  // ── Group management ──────────────────────────────────────────────
 
   async createGroup(input) {
     await this.ready
     const body = input && typeof input === 'object' ? input : {}
-    const name = String(body.name || '跨端协作群聊').trim().slice(0, 120) || '跨端协作群聊'
-    const mode = normalizeMode(body.mode)
+    const name = String(body.name || '跨端群聊').trim().slice(0, 120) || '跨端群聊'
     const requested = this.#normalizeMembersInput(body.members)
     const members = await this.#resolveMembers(requested)
-    const importLimit = body.importHistory === false
-      ? 0
-      : Math.max(0, Math.min(40, Math.trunc(Number(body.importLimit ?? 12)) || 12))
     const now = nowIso()
     const group = {
-      id: newId('group'),
-      name,
-      createdAt: now,
-      updatedAt: now,
-      mode,
-      members,
-      messages: [],
-      activeRound: null,
+      id: newId('group'), name, createdAt: now, updatedAt: now,
+      autoReply: body.autoReply !== false, seq: 0, members, messages: [],
     }
-    let warnings = []
-    if (importLimit > 0) warnings = await this.#importHistory(group, members, importLimit)
     this.state.groups.push(group)
+    for (const member of members) if (member.nodeKey === 'local') this.#addLocalBinding(group, member)
     this.#save()
-    return { group: jsonClone(group), warnings }
+    const remoteJoined = []
+    let joining = null
+    try {
+      for (const member of members) {
+        if (member.nodeKey === 'local') continue
+        joining = member
+        await this.#joinRemoteMember(group, member)
+        remoteJoined.push(member)
+      }
+    } catch (error) {
+      for (const member of remoteJoined) await this.#leaveRemoteMember(group, member)
+      this.#removeLocalBindingsForRoom(group.id)
+      this.state.groups = this.state.groups.filter((g) => g.id !== group.id)
+      this.#save()
+      throw new ServiceError(error.status || 502, 'join-failed', `对话「${joining?.title || ''}」所在节点加入实时群聊失败：${errorMessage(error)}`)
+    }
+    return { group: jsonClone(group) }
   }
 
   async addMembers(groupId, input) {
     await this.ready
     const group = this.#group(groupId)
-    if (group.activeRound?.status === 'running') {
-      throw new ServiceError(409, 'round-running', '本轮群聊还在进行，等结束后再拉入新对话')
-    }
     const body = input && typeof input === 'object' ? input : {}
     const requested = this.#normalizeMembersInput(body.members)
     const fresh = requested.filter((m) => !group.members.some((x) => x.nodeKey === m.nodeKey && x.sessionId === m.sessionId))
     if (!fresh.length) throw new ServiceError(409, 'member-exists', '所选对话已经在这个群聊里了')
-    if (group.members.length + fresh.length > MAX_MEMBERS) {
-      throw new ServiceError(400, 'too-many-members', `一个群聊最多 ${MAX_MEMBERS} 个成员`)
+    if (group.members.length + fresh.length > MAX_GROUP_MEMBERS) {
+      throw new ServiceError(400, 'too-many-members', `一个群聊最多 ${MAX_GROUP_MEMBERS} 个成员`)
     }
     const members = await this.#resolveMembers(fresh)
     group.members.push(...members)
-    const importLimit = body.importHistory === false
-      ? 0
-      : Math.max(0, Math.min(40, Math.trunc(Number(body.importLimit ?? 12)) || 12))
-    let warnings = []
-    if (importLimit > 0) warnings = await this.#importHistory(group, members, importLimit)
+    for (const member of members) if (member.nodeKey === 'local') this.#addLocalBinding(group, member)
     group.updatedAt = nowIso()
     this.#save()
-    return { group: jsonClone(group), warnings }
+    const remoteJoined = []
+    let joining = null
+    try {
+      for (const member of members) {
+        if (member.nodeKey === 'local') continue
+        joining = member
+        await this.#joinRemoteMember(group, member)
+        remoteJoined.push(member)
+      }
+    } catch (error) {
+      for (const member of remoteJoined) await this.#leaveRemoteMember(group, member)
+      const ids = new Set(members.map((m) => m.id))
+      group.members = group.members.filter((m) => !ids.has(m.id))
+      for (const member of members) {
+        if (member.nodeKey === 'local') this.#removeBinding(group.id, member.sessionId)
+      }
+      this.#save()
+      throw new ServiceError(error.status || 502, 'join-failed', `对话「${joining?.title || ''}」加入实时群聊失败：${errorMessage(error)}`)
+    }
+    return { group: jsonClone(group) }
   }
 
   async removeMember(groupId, memberId) {
     await this.ready
     const group = this.#group(groupId)
-    if (group.activeRound?.status === 'running') {
-      throw new ServiceError(409, 'round-running', '本轮群聊还在进行，等结束后再移除成员')
-    }
-    const before = group.members.length
+    const member = group.members.find((m) => m.id === memberId)
+    if (!member) throw new ServiceError(404, 'member-not-found', '找不到该群成员')
+    if (member.nodeKey !== 'local') await this.#leaveRemoteMember(group, member)
+    this.#removeBinding(group.id, member.sessionId)
     group.members = group.members.filter((m) => m.id !== memberId)
-    if (group.members.length === before) throw new ServiceError(404, 'member-not-found', '找不到该群成员')
     group.updatedAt = nowIso()
     this.#save()
     return { group: jsonClone(group) }
@@ -994,8 +790,14 @@ export class TailnetGroupService {
       if (!name) throw new ServiceError(400, 'bad-name', '群聊名称不能为空')
       group.name = name
     }
-    if (body.mode !== undefined) group.mode = normalizeMode(body.mode)
+    if (body.autoReply !== undefined) group.autoReply = body.autoReply !== false
     group.updatedAt = nowIso()
+    for (const binding of this.state.bindings) {
+      if (binding.local && binding.roomId === group.id) {
+        binding.roomName = group.name
+        binding.autoReply = group.autoReply
+      }
+    }
     this.#save()
     return { group: jsonClone(group) }
   }
@@ -1003,260 +805,459 @@ export class TailnetGroupService {
   async deleteGroup(groupId) {
     await this.ready
     const group = this.#group(groupId)
-    if (group.activeRound?.status === 'running') {
-      throw new ServiceError(409, 'round-running', '本轮群聊还在进行，等结束后再删除群聊')
+    for (const member of group.members) {
+      if (member.nodeKey !== 'local') await this.#leaveRemoteMember(group, member)
     }
-    this.state.groups = this.state.groups.filter((g) => g.id !== groupId)
+    this.#removeLocalBindingsForRoom(group.id)
+    this.state.groups = this.state.groups.filter((g) => g.id !== group.id)
     this.#save()
     return { removed: groupId }
   }
 
-  // ── Sending a round ───────────────────────────────────────────────
+  // ── Room messages ────────────────────────────────────────────────
 
-  async sendGroupMessage(groupId, text) {
-    await this.ready
-    const group = this.#group(groupId)
-    const messageText = String(text ?? '').trim()
-    if (!messageText) throw new ServiceError(400, 'empty-message', '消息不能为空')
-    if (messageText.length > 20000) throw new ServiceError(400, 'message-too-long', '消息不要超过 20000 个字符')
-    if (group.activeRound?.status === 'running') {
-      throw new ServiceError(409, 'round-running', '上一轮还在进行，等所有成员回复完再发送')
+  #appendRoomMessage(group, input) {
+    const role = ['user', 'assistant', 'system'].includes(input.role) ? input.role : null
+    if (!role) throw new ServiceError(400, 'bad-message', '消息角色无效')
+    const text = String(input.text ?? '').trim()
+    if (!text) throw new ServiceError(400, 'empty-message', '消息不能为空')
+    if (text.length > 40000) throw new ServiceError(400, 'message-too-long', '消息不要超过 40000 个字符')
+    const clientMessageId = input.clientMessageId ? String(input.clientMessageId).slice(0, 160) : ''
+    if (clientMessageId) {
+      const dup = group.messages.find((m) => m.clientMessageId === clientMessageId)
+      if (dup) return dup
     }
-    if (!group.members.length) throw new ServiceError(409, 'no-members', '群聊里还没有成员，请先拉入对话')
+    let member = null
+    if (input.memberId) {
+      member = group.members.find((m) => m.id === input.memberId)
+      if (!member) throw new ServiceError(404, 'member-not-found', '消息成员不在该群聊中')
+      if (input.sessionId && input.sessionId !== member.sessionId) throw new ServiceError(400, 'member-mismatch', '消息会话与成员不匹配')
+    }
     const now = nowIso()
-    const roundId = newId('round')
-    const userMessageId = newId('msg')
-    group.messages.push({
-      id: userMessageId,
-      role: 'user',
-      text: messageText,
-      ts: now,
-      roundId,
-    })
-    group.activeRound = {
-      id: roundId,
-      userMessageId,
-      status: 'running',
-      mode: group.mode,
-      cancelled: false,
-      startedAt: now,
-      completedAt: '',
-      error: '',
-      responses: group.members.map((m) => ({
-        memberId: m.id,
-        memberName: m.title,
-        nodeName: m.nodeName,
-        status: 'pending',
-        error: '',
-        messageId: '',
-        startedAt: '',
-        completedAt: '',
-      })),
+    const seq = (Number.isInteger(group.seq) ? group.seq : 0) + 1
+    const message = {
+      id: newId('msg'), seq, role, text: text.slice(0, 40000), ts: now,
+      memberId: member?.id || '', memberName: member?.title || '群聊',
+      nodeName: member?.nodeName || '', origin: member ? (input.origin === 'composer' ? 'composer' : 'session') : 'composer',
+      ...(clientMessageId ? { clientMessageId } : {}),
     }
+    group.seq = seq
+    group.messages.push(message)
+    if (group.messages.length > MAX_ROOM_MESSAGES) group.messages = group.messages.slice(-MAX_ROOM_MESSAGES)
     group.updatedAt = now
     this.#save()
-    const task = this.#runRound(group, roundId, messageText)
-    this.rounds.add(task)
-    task.catch((error) => {
-      this.logger?.warn?.('[dsh-tailnet-group] 群聊轮次异常：' + errorMessage(error))
-    }).finally(() => this.rounds.delete(task))
-    return { groupId, roundId }
+    return message
   }
 
-  async #runRound(group, roundId, userText) {
-    const active = () => {
-      const current = this.state.groups.find((g) => g.id === group.id)
-      return current && current.activeRound?.id === roundId ? current : null
+  async postComposerMessage(groupId, text) {
+    await this.ready
+    const group = this.#group(groupId)
+    return { message: this.#appendRoomMessage(group, { role: 'user', text, origin: 'composer', memberId: '' }) }
+  }
+
+  // ── Binding polling / delivery ───────────────────────────────────
+
+  #startPolling() {
+    if (this.pollTimer || this.disposed) return
+    this.pollTimer = setInterval(() => { void this.#pollBindings() }, 1000)
+    this.pollTimer.unref?.()
+  }
+
+  async #pollBindings() {
+    if (this.disposed || !this.state) return
+    for (const binding of [...this.state.bindings]) {
+      const key = this.#bindingKey(binding.roomId, binding.sessionId)
+      if (this.polling.has(key)) continue
+      this.polling.add(key)
+      void this.#flushOutbox(key).catch(() => {})
+      void this.#pollBinding(key).catch((error) => {
+        this.logger?.warn?.('[dsh-tailnet-group] 轮询群聊消息失败：' + errorMessage(error))
+      }).finally(() => { this.polling.delete(key) })
     }
-    const askOne = async (index) => {
-      const current = active()
-      if (!current || current.activeRound.cancelled) return
-      const round = current.activeRound
-      const response = round.responses[index]
-      const member = current.members.find((m) => m.id === response.memberId)
-      if (!member) {
-        response.status = 'error'
-        response.error = '该成员已被移除'
-        response.completedAt = nowIso()
+  }
+
+  async #pollBinding(key) {
+    const binding = this.#getBindingByKey(key)
+    if (!binding || this.disposed) return
+    const now = nowIso()
+    let items = []
+    let meta = null
+    if (binding.local) {
+      const group = this.state.groups.find((g) => g.id === binding.roomId)
+      if (!group) {
+        this.#removeBinding(binding.roomId, binding.sessionId)
         this.#save()
         return
       }
-      response.status = 'running'
-      response.startedAt = nowIso()
-      current.updatedAt = nowIso()
-      this.#save()
-      const context = buildGroupContext(current.messages, { skipRoundId: roundId })
-      const prompt = buildMemberPrompt({ group: current, member, userText, context })
-      const requestId = `tailnet-group-${roundId}-${member.id}-${crypto.randomBytes(3).toString('hex')}`
-      const timeoutMs = this.state.config.requestTimeoutSec * 1000
-      const controller = new AbortController()
-      this.controllers.add(controller)
-      let bucket = this.roundControllers.get(roundId)
-      if (!bucket) {
-        bucket = new Set()
-        this.roundControllers.set(roundId, bucket)
+      meta = {
+        id: group.id, name: group.name, autoReply: group.autoReply !== false, seq: group.seq,
+        members: group.members.map((m) => this.#memberSummary(m)),
       }
-      bucket.add(controller)
-      let result
+      items = group.messages.filter((m) => m.seq > binding.lastSeq).slice(0, 200)
+    } else {
       try {
-        result = await this.#askMember(member, prompt, requestId, timeoutMs, controller.signal)
+        const query = `after=${binding.lastSeq}&memberId=${encodeURIComponent(binding.memberId)}&sessionId=${encodeURIComponent(binding.sessionId)}`
+        const data = await this.#coordinatorFetch(binding, `/v1/rooms/${encodeURIComponent(binding.roomId)}/events?${query}`, { timeoutMs: 8000 })
+        meta = data.room || null
+        items = Array.isArray(data.items) ? data.items : []
       } catch (error) {
-        result = { ok: false, code: 'internal', error: errorMessage(error) }
-      } finally {
-        this.controllers.delete(controller)
-        bucket.delete(controller)
-        if (!bucket.size && this.roundControllers.get(roundId) === bucket) this.roundControllers.delete(roundId)
+        if ([403, 404, 410].includes(error.status)) {
+          this.#removeBinding(binding.roomId, binding.sessionId)
+          this.#save()
+          return
+        }
+        const message = errorMessage(error)
+        if (binding.connected !== false || binding.lastError !== message) {
+          binding.connected = false
+          binding.lastError = message
+          binding.lastPollAt = now
+          this.#save()
+        }
+        return
       }
-      const live = active()
-      if (!live) return
-      const liveRound = live.activeRound
-      if (liveRound.cancelled) return
-      const liveResponse = liveRound.responses[index]
-      liveResponse.completedAt = nowIso()
-      if (result.ok) {
-        const messageId = newId('msg')
-        live.messages.push({
-          id: messageId,
-          role: 'assistant',
-          text: truncateText(String(result.reply), 40000),
-          ts: nowIso(),
-          roundId,
-          memberId: member.id,
-          memberName: member.title,
-          nodeName: member.nodeName,
-        })
-        liveResponse.status = 'done'
-        liveResponse.messageId = messageId
-      } else {
-        liveResponse.status = 'error'
-        liveResponse.error = truncateText(result.error || '回复失败', 1000)
-      }
-      live.updatedAt = nowIso()
-      this.#save()
     }
+    await this.#processRoomItems(binding, items, meta, now)
+  }
 
+  async #processRoomItems(binding, items, meta, now) {
+    let changed = false
+    let toDeliver = []
+    const metaName = typeof meta?.name === 'string' && meta.name ? meta.name : binding.roomName
+    const metaAuto = meta?.autoReply !== undefined ? meta.autoReply !== false : binding.autoReply
+    const metaMembers = Array.isArray(meta?.members)
+      ? meta.members.map(normalizeMemberSummary).filter(Boolean)
+      : binding.members
+    if (binding.roomName !== metaName) { binding.roomName = metaName; changed = true }
+    if (binding.autoReply !== metaAuto) { binding.autoReply = metaAuto; changed = true }
+    if (JSON.stringify(binding.members) !== JSON.stringify(metaMembers)) { binding.members = metaMembers; changed = true }
+    if (Number.isInteger(meta?.seq) && binding.totalMessages !== meta.seq) { binding.totalMessages = meta.seq; changed = true }
+    if (binding.connected !== true || (binding.lastError && !(binding.outbox && binding.outbox.length))) {
+      binding.connected = true
+      if (!(binding.outbox && binding.outbox.length)) binding.lastError = ''
+      changed = true
+    }
+    binding.lastPollAt = now
+
+    const sorted = [...items].sort((a, b) => (Number(a?.seq) || 0) - (Number(b?.seq) || 0))
+    const queuedIds = new Set((binding.pending || []).map((m) => m.id))
+    for (const item of sorted) {
+      if (!item || typeof item !== 'object') continue
+      const seq = Number(item.seq)
+      if (!Number.isInteger(seq) || seq <= binding.lastSeq) continue
+      if (!['user', 'assistant', 'system'].includes(item.role) || typeof item.text !== 'string' || !item.text.trim()) continue
+      const message = messageFromRaw(item, seq)
+      if (!message) continue
+      binding.lastSeq = seq
+      changed = true
+      if (!binding.messages.some((m) => m.id === message.id)) {
+        binding.messages.push(jsonClone(message))
+        binding.messages.sort((a, b) => a.seq - b.seq)
+        if (binding.messages.length > MAX_CACHE_MESSAGES) binding.messages = binding.messages.slice(-MAX_CACHE_MESSAGES)
+      }
+      if (message.memberId && message.memberId === binding.memberId) continue
+      if (queuedIds.has(message.id)) continue
+      if (!Array.isArray(binding.pending)) binding.pending = []
+      binding.pending.push(jsonClone(message))
+      queuedIds.add(message.id)
+    }
+    if (changed) this.#save()
+    await this.#flushPending(binding)
+  }
+
+  async #flushPending(binding) {
+    let changed = false
+    if (!Array.isArray(binding.pending)) binding.pending = []
+    while (binding.pending.length > 0) {
+      const message = binding.pending[0]
+      let delivered = false
+      try {
+        delivered = await this.#deliverInbound(binding, message)
+      } catch (error) {
+        const text = errorMessage(error)
+        if (binding.lastError !== text) { binding.lastError = text; changed = true }
+        break
+      }
+      if (!delivered) break
+      binding.pending.shift()
+      changed = true
+    }
+    if (binding.lastError && binding.pending.length === 0) { binding.lastError = ''; changed = true }
+    if (changed) this.#save()
+  }
+
+  #formatRoomMessage(binding, message) {
+    const fromComposer = !message.memberId
+    const who = fromComposer
+      ? '群聊公共输入框（人类）'
+      : `${message.memberName || '成员'}${message.nodeName ? ` @ ${message.nodeName}` : ''}`
+    if (message.role === 'assistant') {
+      return `【跨端群聊 · ${binding.roomName}】\n成员「${who}」的最新进展（仅作上下文同步，不必单独回复）：\n${message.text}`
+    }
+    if (message.role === 'system') {
+      return `【跨端群聊 · ${binding.roomName}】\n系统消息：\n${message.text}`
+    }
+    return `【跨端群聊 · ${binding.roomName}】\n来自「${who}」的消息：\n${message.text}\n\n（这条消息来自同一群聊中的另一个 DSH 对话。请留在你当前设备的原工作区、权限和工具环境中处理；你的最终回复会自动同步回群聊，其他对话的进展也会实时同步到这里。）`
+  }
+
+  #injectContext(binding, text) {
+    const agent = this.agents && typeof this.agents.get === 'function' ? this.agents.get(binding.sessionId) : undefined
+    if (!agent || typeof agent.inject !== 'function') return false
+    const block = Object.freeze({ type: 'text', text })
+    const message = Object.freeze({
+      id: crypto.randomUUID(),
+      role: 'user',
+      content: Object.freeze([block]),
+      source: Object.freeze({ kind: 'tailnet-group' }),
+    })
     try {
-      const round = group.activeRound
-      if (round.mode === 'parallel') {
-        await Promise.all(round.responses.map((_, index) => askOne(index)))
-      } else {
-        for (let i = 0; i < round.responses.length; i++) await askOne(i)
+      agent.inject(message)
+      return true
+    } catch (error) {
+      throw new Error(`写入本对话上下文失败：${errorMessage(error)}`)
+    }
+  }
+
+  async #deliverInbound(binding, message) {
+    const text = this.#formatRoomMessage(binding, message)
+    if (message.role === 'user' && binding.autoReply !== false) {
+      try {
+        await this.sessionController.prompt({
+          requestId: `${RELAY_PREFIX}${message.id}`,
+          sessionId: binding.sessionId,
+          mode: 'queue',
+          content: [{ type: 'text', text }],
+        }, AbortSignal.timeout(15000))
+      } catch (error) {
+        const wrapped = new Error(`把群聊消息送入本对话失败：${errorMessage(error)}`)
+        wrapped.code = error?.code
+        throw wrapped
+      }
+      return true
+    }
+    return this.#injectContext(binding, text)
+  }
+
+  // ── Outbound from the local conversation ─────────────────────────
+
+  onSessionEvent(session, event) {
+    try {
+      if (!this.state || this.disposed || !session?.id || !event) return
+      const sessionId = session.id
+      const bindings = this.#localBindingsForSession(sessionId).filter((b) => this.#getBinding(b.roomId, b.sessionId) === b)
+      if (event.type === 'turn/start') {
+        this.pendingAssistant.delete(sessionId)
+        return
+      }
+      if (!bindings.length) return
+      if (event.type === 'user/message') {
+        const data = event.data
+        if (data?.source?.kind !== 'user') return
+        const rpcId = String(data.source?.rpcId || '')
+        if (rpcId.startsWith(RELAY_PREFIX)) return
+        const text = extractText(data.content)
+        if (!text) return
+        for (const binding of bindings) {
+          this.#enqueueOutbound(binding, 'user', text, `${sessionId}:${event.seq}:user`)
+        }
+        return
+      }
+      if (event.type === 'assistant/message') {
+        if (event.data?.interrupted === true) return
+        const text = extractText(event.data?.message?.content)
+        if (text) this.pendingAssistant.set(sessionId, { text, seq: event.seq })
+        return
+      }
+      if (event.type === 'turn/end') {
+        const pending = this.pendingAssistant.get(sessionId)
+        if (!pending) return
+        this.pendingAssistant.delete(sessionId)
+        for (const binding of bindings) {
+          this.#enqueueOutbound(binding, 'assistant', pending.text, `${sessionId}:${pending.seq}:assistant`)
+        }
       }
     } catch (error) {
-      this.logger?.warn?.('[dsh-tailnet-group] 群聊轮次异常：' + errorMessage(error))
+      this.logger?.warn?.('[dsh-tailnet-group] 捕获本对话消息失败：' + errorMessage(error))
     }
-    const live = active()
-    if (!live) return
-    const round = live.activeRound
-    for (const response of round.responses) {
-      if (response.status === 'pending' || response.status === 'running') {
-        response.status = 'error'
-        response.error = round.cancelled ? '本轮已停止' : (response.error || '本轮已结束，但该成员没有返回结果')
-        response.completedAt = nowIso()
+  }
+
+  #cacheMessage(binding, message) {
+    if (!message || !message.id) return
+    if (!binding.messages.some((m) => m.id === message.id)) {
+      binding.messages.push(jsonClone(message))
+      binding.messages.sort((a, b) => a.seq - b.seq)
+      if (binding.messages.length > MAX_CACHE_MESSAGES) binding.messages = binding.messages.slice(-MAX_CACHE_MESSAGES)
+    }
+    if (Number.isInteger(message.seq) && message.seq > (binding.totalMessages || 0)) binding.totalMessages = message.seq
+  }
+
+  #enqueueOutbound(binding, role, text, clientMessageId) {
+    if (!Array.isArray(binding.outbox)) binding.outbox = []
+    if (!binding.outbox.some((x) => x.clientMessageId === clientMessageId)) {
+      binding.outbox.push({
+        id: newId('out'), role, text, clientMessageId,
+        createdAt: nowIso(), attempts: 0, nextAttemptAt: 0,
+      })
+      this.#save()
+    }
+    void this.#flushOutbox(this.#bindingKey(binding.roomId, binding.sessionId))
+  }
+
+  async #flushOutbox(key) {
+    if (this.outboxRunning.has(key)) return
+    this.outboxRunning.add(key)
+    try {
+      for (;;) {
+        const binding = this.#getBindingByKey(key)
+        if (!binding) break
+        if (!Array.isArray(binding.outbox)) binding.outbox = []
+        const item = binding.outbox[0]
+        if (!item) break
+        if (Number(item.nextAttemptAt) > Date.now()) break
+        try {
+          await this.#sendOutboxItem(binding, item)
+          const current = this.#getBindingByKey(key)
+          if (current) {
+            current.outbox = current.outbox.filter((x) => x.id !== item.id)
+            current.connected = true
+            if (current.lastError.startsWith('同步到群聊失败')) current.lastError = ''
+            this.#save()
+          }
+        } catch (error) {
+          const current = this.#getBindingByKey(key)
+          if (current) {
+            item.attempts = (item.attempts || 0) + 1
+            item.nextAttemptAt = Date.now() + Math.min(30000, 1000 * Math.pow(2, Math.min(item.attempts, 5)))
+            current.lastError = `同步到群聊失败：${errorMessage(error)}`
+            if (!current.local && [403, 404, 410].includes(error.status)) {
+              this.#removeBinding(current.roomId, current.sessionId)
+            }
+            this.#save()
+          }
+          break
+        }
       }
+    } finally {
+      this.outboxRunning.delete(key)
     }
-    if (round.cancelled) {
-      round.status = 'error'
-      round.error = round.error || '本轮已被用户停止'
-      round.completedAt = round.completedAt || nowIso()
-      live.updatedAt = nowIso()
+  }
+
+  async #sendOutboxItem(binding, item) {
+    const payload = {
+      memberId: binding.memberId, sessionId: binding.sessionId,
+      role: item.role, text: item.text, clientMessageId: item.clientMessageId, origin: 'session',
+    }
+    if (binding.local) {
+      const group = this.state.groups.find((g) => g.id === binding.roomId)
+      if (!group) throw new ServiceError(404, 'group-not-found', '群聊不存在')
+      const message = this.#appendRoomMessage(group, payload)
+      this.#cacheMessage(binding, message)
       this.#save()
       return
     }
-    const anyDone = round.responses.some((r) => r.status === 'done')
-    round.status = anyDone ? 'done' : 'error'
-    if (!anyDone) round.error = '本轮没有成员成功回复'
-    round.completedAt = nowIso()
-    live.updatedAt = nowIso()
-    this.#save()
+    const data = await this.#coordinatorFetch(binding, `/v1/rooms/${encodeURIComponent(binding.roomId)}/messages`, {
+      method: 'POST', timeoutMs: 10000, body: payload,
+    })
+    const message = data.message
+    if (!message) throw new ServiceError(502, 'coordinator-error', '协调节点没有返回已保存的消息')
+    this.#cacheMessage(binding, message)
   }
 
-  async cancelRound(groupId) {
-    await this.ready
-    const group = this.#group(groupId)
-    const round = group.activeRound
-    if (!round || round.status !== 'running') {
-      throw new ServiceError(409, 'no-running-round', '当前没有正在进行的轮次')
-    }
-    const now = nowIso()
-    round.cancelled = true
-    round.status = 'error'
-    round.error = '本轮已被用户停止'
-    round.completedAt = now
-    for (const response of round.responses) {
-      if (response.status === 'pending' || response.status === 'running') {
-        response.status = 'error'
-        response.error = '本轮已停止'
-        response.completedAt = now
-      }
-    }
-    const bucket = this.roundControllers.get(round.id)
-    if (bucket) {
-      for (const controller of bucket) {
-        try { controller.abort(new Error('round cancelled')) } catch { /* ignore */ }
-      }
-      this.roundControllers.delete(round.id)
-    }
-    group.updatedAt = now
-    this.#save()
-    return { group: this.#groupSummary(group) }
-  }
-
-  async #askMember(member, prompt, requestId, timeoutMs, signal) {
-    if (member.nodeKey === 'local') {
-      return this.askLocalSession({
-        sessionId: member.sessionId,
-        prompt,
-        requestId,
-        timeoutMs,
-        signal,
-      })
-    }
-    const peer = this.state.peers.find((p) => p.id === member.nodeKey)
-    if (!peer) {
-      return { ok: false, code: 'node-missing', error: '该成员所在节点已被移除，请重新添加节点或在群聊中移除该成员' }
-    }
+  async #coordinatorFetch(binding, endpoint, options = {}) {
+    const method = options.method || 'GET'
+    const combined = this.#signalWithTimeout(options.signal, Math.max(1000, options.timeoutMs || 8000))
     try {
-      const data = await this.#peerFetch(
-        peer,
-        `/v1/sessions/${encodeURIComponent(member.sessionId)}/ask`,
-        {
-          method: 'POST',
-          body: { requestId, prompt, timeoutMs },
-          timeoutMs: timeoutMs + 15000,
-          signal,
-          allowFailure: true,
-        },
-      )
-      if (data.ok === true) {
-        const reply = String(data.reply || '').trim()
-        if (reply) return { ok: true, reply }
-        return { ok: false, code: 'no-output', error: '对端对话返回了空回复' }
+      let response
+      try {
+        response = await this.fetchImpl(`${binding.coordinatorUrl}${endpoint}`, {
+          method,
+          headers: {
+            Authorization: `Bearer ${binding.coordinatorToken || this.state.config.token}`, Accept: 'application/json',
+            ...(options.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+          },
+          ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
+          signal: combined.signal,
+        })
+      } catch (error) {
+        if (combined.didTimeout()) throw new ServiceError(504, 'coordinator-timeout', '连接群聊协调节点超时')
+        throw new ServiceError(502, 'coordinator-unreachable', `连不上群聊协调节点（${binding.coordinatorUrl}）：${errorMessage(error)}`)
       }
-      return { ok: false, code: String(data.code || 'peer-failed'), error: String(data.error || '对端对话没有返回结果') }
-    } catch (error) {
-      return { ok: false, code: error.code || 'peer-failed', error: errorMessage(error) }
+      const raw = await response.text()
+      let data = null
+      try { data = raw ? JSON.parse(raw) : null } catch { data = null }
+      if (!response.ok) {
+        if (response.status === 401 || response.status === 403) throw new ServiceError(401, 'coordinator-auth', '群聊协调节点鉴权失败：请确认两端集群口令一致')
+        throw new ServiceError(response.status, data?.code || 'coordinator-http', String(data?.error || `协调节点返回 HTTP ${response.status}`))
+      }
+      if (!data || data.ok !== true) throw new ServiceError(502, 'coordinator-error', String(data?.error || '群聊协调节点返回失败'))
+      return data
+    } finally {
+      combined.cleanup()
     }
   }
 
-  async waitForGroupIdle(groupId, timeoutMs = 300000) {
+  // ── UI read/send helpers ─────────────────────────────────────────
+
+  async sessionRooms(sessionId) {
     await this.ready
-    const deadline = Date.now() + Math.max(1000, Math.min(900000, timeoutMs))
-    while (Date.now() < deadline) {
-      const group = this.#group(groupId)
-      if (group.activeRound?.status !== 'running') {
-        return { group: this.#groupSummary(group), detail: jsonClone(group) }
+    const sid = String(sessionId || '').trim()
+    if (!sid) return { rooms: [] }
+    const rooms = []
+    for (const binding of this.state.bindings.filter((b) => b.sessionId === sid)) {
+      if (binding.local) {
+        const group = this.state.groups.find((g) => g.id === binding.roomId)
+        if (!group) continue
+        rooms.push({
+          roomId: group.id, name: group.name, autoReply: group.autoReply !== false,
+          local: true, connected: true, lastError: binding.lastError || '', memberId: binding.memberId,
+          coordinatorUrl: binding.coordinatorUrl,
+          members: group.members.map((m) => this.#memberSummary(m)),
+          messages: jsonClone(group.messages.slice(-60)), seq: group.seq,
+          totalMessages: group.messages.length, lastMessageAt: group.messages.length ? group.messages[group.messages.length - 1].ts : '',
+        })
+      } else {
+        rooms.push({
+          roomId: binding.roomId, name: binding.roomName, autoReply: binding.autoReply !== false,
+          local: false, connected: binding.connected !== false, lastError: binding.lastError || '', memberId: binding.memberId,
+          coordinatorUrl: binding.coordinatorUrl,
+          members: jsonClone(binding.members),
+          messages: jsonClone(binding.messages.slice(-60)), seq: binding.lastSeq,
+          totalMessages: binding.totalMessages,
+          lastMessageAt: binding.messages.length ? binding.messages[binding.messages.length - 1].ts : '',
+        })
       }
-      await new Promise((resolve) => {
-        const timer = setTimeout(resolve, 500)
-        timer.unref?.()
-      })
     }
-    const group = this.#group(groupId)
-    return { group: this.#groupSummary(group), detail: jsonClone(group), timedOut: group.activeRound?.status === 'running' }
+    return { rooms }
   }
 
-  // ── Peer HTTP protocol ────────────────────────────────────────────
+  async sessionRoomSend(sessionId, roomId, text) {
+    await this.ready
+    const messageText = String(text ?? '').trim()
+    if (!messageText) throw new ServiceError(400, 'empty-message', '消息不能为空')
+    if (messageText.length > 40000) throw new ServiceError(400, 'message-too-long', '消息不要超过 40000 个字符')
+    const binding = this.#getBinding(String(roomId || ''), String(sessionId || ''))
+    if (!binding) throw new ServiceError(404, 'binding-not-found', '当前对话没有加入这个群聊')
+    let message
+    if (binding.local) {
+      const group = this.state.groups.find((g) => g.id === binding.roomId)
+      if (!group) throw new ServiceError(404, 'group-not-found', '群聊不存在')
+      message = this.#appendRoomMessage(group, { role: 'user', text: messageText, origin: 'composer', memberId: '' })
+    } else {
+      const data = await this.#coordinatorFetch(binding, `/v1/rooms/${encodeURIComponent(binding.roomId)}/messages`, {
+        method: 'POST', timeoutMs: 10000,
+        body: { role: 'user', text: messageText, origin: 'composer', memberId: '' },
+      })
+      message = data.message
+    }
+    if (message) {
+      // Cache for the dock UI, but keep lastSeq so the normal poll still delivers
+      // this composer message to the local session and advances the cursor.
+      this.#cacheMessage(binding, message)
+      this.#save()
+    }
+    return { message: jsonClone(message) }
+  }
+
+  // ── Peer HTTP protocol ───────────────────────────────────────────
 
   #authorized(req) {
     const header = String(req.headers.authorization || '')
@@ -1273,53 +1274,104 @@ export class TailnetGroupService {
       const pathname = url.pathname.replace(/\/+$/, '') || '/'
       if (req.method === 'GET' && pathname === '/v1/ping') {
         return sendJson(res, 200, {
-          ok: true,
-          service: SERVICE_TAG,
-          protocol: PROTOCOL_VERSION,
-          version: this.version,
-          nodeId: this.state.nodeId,
-          name: this.state.config.name,
-          tailnetIps: localTailscaleIps(),
+          ok: true, service: SERVICE_TAG, protocol: PROTOCOL_VERSION, version: this.version,
+          nodeId: this.state.nodeId, name: this.state.config.name, tailnetIps: localTailscaleIps(),
         })
       }
       if (req.method === 'GET' && pathname === '/v1/sessions') {
         return sendJson(res, 200, {
-          ok: true,
-          service: SERVICE_TAG,
-          nodeId: this.state.nodeId,
-          name: this.state.config.name,
+          ok: true, service: SERVICE_TAG, nodeId: this.state.nodeId, name: this.state.config.name,
           items: await this.#listLocalSessions(),
         })
       }
-      let match = /^\/v1\/sessions\/([^/]+)\/history$/.exec(pathname)
+      if (req.method === 'POST' && pathname === '/v1/rooms/join') {
+        const body = await readBody(req)
+        const roomId = String(body.roomId || '').trim()
+        const sessionId = String(body.sessionId || '').trim()
+        const memberId = String(body.memberId || '').trim()
+        if (!roomId || !sessionId || !memberId) throw new ServiceError(400, 'bad-join', '加入群聊的参数不完整')
+        const coordinatorUrl = normalizePeerUrl(body.coordinatorUrl)
+        const recentMessages = []
+        if (Array.isArray(body.recentMessages)) {
+          for (let i = 0; i < body.recentMessages.length && i < MAX_CACHE_MESSAGES; i++) {
+            const m = messageFromRaw(body.recentMessages[i], i + 1)
+            if (m) recentMessages.push(m)
+          }
+        }
+        const binding = {
+          roomId,
+          roomName: String(body.roomName || '跨端群聊').trim().slice(0, 120) || '跨端群聊',
+          coordinatorUrl,
+          coordinatorToken: String(body.coordinatorToken || '').slice(0, 256),
+          coordinatorNodeId: String(body.coordinatorNodeId || ''),
+          coordinatorName: String(body.coordinatorName || '节点').slice(0, 80),
+          local: false,
+          memberId,
+          nodeId: String(body.nodeId || ''),
+          sessionId,
+          autoReply: body.autoReply !== false,
+          lastSeq: Number.isInteger(body.lastSeq) && body.lastSeq >= 0 ? body.lastSeq : 0,
+          totalMessages: Number.isInteger(body.totalMessages) && body.totalMessages >= 0 ? body.totalMessages : recentMessages.length,
+          joinedAt: nowIso(),
+          lastPollAt: '',
+          lastError: '',
+          connected: true,
+          members: Array.isArray(body.members) ? body.members.map(normalizeMemberSummary).filter(Boolean) : [],
+          messages: recentMessages,
+          pending: [],
+          outbox: [],
+        }
+        const index = this.state.bindings.findIndex((b) => b.roomId === roomId && b.sessionId === sessionId)
+        if (index >= 0) this.state.bindings[index] = binding
+        else this.state.bindings.push(binding)
+        this.#save()
+        return sendJson(res, 200, { ok: true, service: SERVICE_TAG })
+      }
+      if (req.method === 'POST' && pathname === '/v1/rooms/leave') {
+        const body = await readBody(req)
+        const removed = this.#removeBinding(String(body.roomId || ''), String(body.sessionId || ''))
+        if (removed) this.#save()
+        return sendJson(res, 200, { ok: true, service: SERVICE_TAG, removed })
+      }
+      let match = /^\/v1\/rooms\/([^/]+)\/events$/.exec(pathname)
       if (req.method === 'GET' && match) {
-        const sessionId = decodeURIComponent(match[1])
-        const limit = Math.max(1, Math.min(100, Number(url.searchParams.get('limit')) || 12))
+        const group = this.#group(decodeURIComponent(match[1]))
+        const memberId = url.searchParams.get('memberId') || ''
+        const sessionId = url.searchParams.get('sessionId') || ''
+        if (!memberId || !sessionId) throw new ServiceError(403, 'member-required', '缺少群聊成员身份')
+        if (!group.members.some((m) => m.id === memberId && m.sessionId === sessionId)) {
+          throw new ServiceError(410, 'member-removed', '该对话已被移出群聊')
+        }
+        const after = Math.max(0, Math.trunc(Number(url.searchParams.get('after')) || 0))
+        const items = group.messages.filter((m) => m.seq > after).slice(0, 200)
         return sendJson(res, 200, {
           ok: true,
-          items: await this.#localHistory(sessionId, limit),
+          room: {
+            id: group.id, name: group.name, autoReply: group.autoReply !== false, seq: group.seq,
+            updatedAt: group.updatedAt, members: group.members.map((m) => this.#memberSummary(m)),
+          },
+          items,
         })
       }
-      match = /^\/v1\/sessions\/([^/]+)\/ask$/.exec(pathname)
+      match = /^\/v1\/rooms\/([^/]+)\/messages$/.exec(pathname)
       if (req.method === 'POST' && match) {
+        const group = this.#group(decodeURIComponent(match[1]))
         const body = await readBody(req)
-        const sessionId = decodeURIComponent(match[1])
-        const timeoutMs = Math.max(10000, Math.min(900000, Number(body.timeoutMs) || this.state.config.requestTimeoutSec * 1000))
-        const result = await this.askLocalSession({
-          sessionId,
-          prompt: typeof body.prompt === 'string' ? body.prompt : '',
-          requestId: typeof body.requestId === 'string' ? body.requestId : `peer-${crypto.randomUUID()}`,
-          timeoutMs,
+        const message = this.#appendRoomMessage(group, {
+          memberId: body.memberId ? String(body.memberId) : '',
+          sessionId: body.sessionId ? String(body.sessionId) : '',
+          role: body.role,
+          text: body.text,
+          origin: body.origin === 'composer' ? 'composer' : 'session',
+          clientMessageId: body.clientMessageId ? String(body.clientMessageId) : '',
         })
-        return sendJson(res, 200, result)
+        return sendJson(res, 200, { ok: true, service: SERVICE_TAG, message })
       }
-      return sendJson(res, 404, { ok: false, error: '未找到该节点接口' })
+      return sendJson(res, 404, { ok: false, code: 'not-found', error: '未找到该节点接口' })
     } catch (error) {
       const status = error instanceof ServiceError ? error.status : 500
       return sendJson(res, Number.isInteger(status) && status >= 400 && status < 600 ? status : 500, {
-        ok: false,
-        code: error?.code || 'internal',
-        error: errorMessage(error),
+        ok: false, code: error?.code || 'internal', error: errorMessage(error),
       })
     }
   }
@@ -1329,11 +1381,7 @@ export class TailnetGroupService {
   #sameOrigin(req) {
     const origin = req.headers.origin
     if (!origin) return true
-    try {
-      return new URL(String(origin)).host === req.headers.host
-    } catch {
-      return false
-    }
+    try { return new URL(String(origin)).host === req.headers.host } catch { return false }
   }
 
   async handleUiRequest(req, res, prefix = '/api/dsh-tailnet-group') {
@@ -1349,7 +1397,7 @@ export class TailnetGroupService {
       const method = req.method || 'GET'
       const body = method === 'POST' || method === 'PATCH' ? await readBody(req) : {}
 
-      if (method === 'GET' && sub === '/state') return sendJson(res, 200, { ok: true, state: this.publicState() })
+      if (method === 'GET' && sub === '/state') return sendJson(res, 200, { ok: true, state: this.publicState(true) })
       if (method === 'POST' && sub === '/config') return sendJson(res, 200, { ok: true, state: await this.updateConfig(body) })
       if (method === 'POST' && sub === '/discover') return sendJson(res, 200, { ok: true, result: await this.discover() })
       if (method === 'POST' && sub === '/peers') return sendJson(res, 200, { ok: true, result: await this.addPeer(body) })
@@ -1365,22 +1413,24 @@ export class TailnetGroupService {
       if (method === 'POST' && match) return sendJson(res, 200, { ok: true, result: await this.addMembers(decodeURIComponent(match[1]), body) })
       match = /^\/groups\/([^/]+)\/members\/([^/]+)$/.exec(sub)
       if (method === 'DELETE' && match) return sendJson(res, 200, { ok: true, result: await this.removeMember(decodeURIComponent(match[1]), decodeURIComponent(match[2])) })
-      match = /^\/groups\/([^/]+)\/send$/.exec(sub)
-      if (method === 'POST' && match) return sendJson(res, 200, { ok: true, result: await this.sendGroupMessage(decodeURIComponent(match[1]), body.text) })
-      match = /^\/groups\/([^/]+)\/cancel$/.exec(sub)
-      if (method === 'POST' && match) return sendJson(res, 200, { ok: true, result: await this.cancelRound(decodeURIComponent(match[1])) })
+      match = /^\/groups\/([^/]+)\/composer$/.exec(sub)
+      if (method === 'POST' && match) return sendJson(res, 200, { ok: true, result: await this.postComposerMessage(decodeURIComponent(match[1]), body.text) })
       match = /^\/groups\/([^/]+)$/.exec(sub)
       if (method === 'GET' && match) return sendJson(res, 200, { ok: true, group: this.getGroupDetail(decodeURIComponent(match[1])) })
       if (method === 'PATCH' && match) return sendJson(res, 200, { ok: true, result: await this.updateGroup(decodeURIComponent(match[1]), body) })
       if (method === 'DELETE' && match) return sendJson(res, 200, { ok: true, result: await this.deleteGroup(decodeURIComponent(match[1])) })
 
+      if (method === 'GET' && sub === '/session-room') {
+        return sendJson(res, 200, { ok: true, result: await this.sessionRooms(url.searchParams.get('sessionId') || '') })
+      }
+      if (method === 'POST' && sub === '/session-room/send') {
+        return sendJson(res, 200, { ok: true, result: await this.sessionRoomSend(body.sessionId, body.roomId, body.text) })
+      }
       return sendJson(res, 404, { ok: false, error: '接口不存在' })
     } catch (error) {
       const status = error instanceof ServiceError ? error.status : 500
       return sendJson(res, Number.isInteger(status) && status >= 400 && status < 600 ? status : 500, {
-        ok: false,
-        code: error?.code || 'internal',
-        error: errorMessage(error),
+        ok: false, code: error?.code || 'internal', error: errorMessage(error),
       })
     }
   }
@@ -1391,9 +1441,7 @@ export class TailnetGroupService {
     await this.ready
     const action = String(args?.action || '')
     try {
-      if (action === 'status') {
-        return { ok: true, summary: this.#statusSummary(), data: this.publicState(false) }
-      }
+      if (action === 'status') return { ok: true, summary: this.#statusSummary(), data: this.publicState(false) }
       if (action === 'list_sessions') {
         const result = await this.listSessions(String(args?.nodeKey || args?.node || 'local'))
         const lines = result.items.map((s, i) => {
@@ -1409,74 +1457,46 @@ export class TailnetGroupService {
       if (action === 'list_groups') {
         const groups = this.state.groups.map((g) => this.#groupSummary(g))
         const summary = groups.length
-          ? `共有 ${groups.length} 个群聊：\n${groups.map((g) => `- ${g.name} | groupId=${g.id} | ${g.memberCount} 个成员 | ${g.messageCount} 条消息${g.activeRound?.status === 'running' ? ' | 进行中' : ''}`).join('\n')}`
+          ? `共有 ${groups.length} 个实时群聊：\n${groups.map((g) => `- ${g.name} | groupId=${g.id} | ${g.memberCount} 个成员 | ${g.messageCount} 条消息`).join('\n')}`
           : '还没有群聊。'
         return { ok: true, summary, data: { groups } }
       }
       if (action === 'get_group') {
         const group = this.getGroupDetail(String(args?.groupId || ''))
-        const recent = group.messages.slice(-8).map((m) => {
-          const who = m.role === 'user' ? '用户' : `${m.memberName || '成员'}@${m.nodeName || ''}`
-          return `【${who}${m.imported ? '·历史' : ''}】${truncateText(m.text, 700)}`
+        const recent = group.messages.slice(-12).map((m) => {
+          const who = m.memberId ? `${m.memberName || '成员'}@${m.nodeName || ''}` : '群聊'
+          return `【${who}·${m.role}】${truncateText(m.text, 500)}`
         })
         const summary = [
-          `群聊「${group.name}」groupId=${group.id}，${group.members.length} 个成员、${group.messages.length} 条消息。`,
+          `实时群聊「${group.name}」groupId=${group.id}，${group.members.length} 个成员、${group.messages.length} 条消息；对话留在各自设备原环境中，消息实时同步。`,
           `成员：${group.members.map((m) => `${m.title}@${m.nodeName}(memberId=${m.id})`).join('；') || '无'}`,
-          group.activeRound ? `最近一轮：${group.activeRound.status}` : '',
-          recent.length ? `最近消息：\n${recent.join('\n')}` : '',
-        ].filter(Boolean).join('\n')
+          recent.length ? `最近消息：\n${recent.join('\n')}` : '群里还没有消息。',
+        ].join('\n')
         return { ok: true, summary, data: { group } }
       }
       if (action === 'create_group') {
-        const result = await this.createGroup({
-          name: args?.name,
-          mode: args?.mode,
-          members: args?.members,
-          importHistory: args?.importHistory,
-          importLimit: args?.importLimit,
-        })
+        const result = await this.createGroup({ name: args?.name, members: args?.members, autoReply: args?.autoReply })
         const summary = [
-          `已创建群聊「${result.group.name}」，groupId=${result.group.id}，拉入 ${result.group.members.length} 个对话。`,
+          `已创建实时群聊「${result.group.name}」，groupId=${result.group.id}，成员对话会在各自设备原环境中运行并实时同步消息。`,
           `成员：${result.group.members.map((m) => `${m.title}@${m.nodeName}(memberId=${m.id})`).join('；')}`,
-          ...(result.warnings.length ? [`导入警告：${result.warnings.join('；')}`] : []),
         ].join('\n')
         return { ok: true, summary, data: result }
       }
       if (action === 'add_members') {
-        const result = await this.addMembers(String(args?.groupId || ''), {
-          members: args?.members,
-          importHistory: args?.importHistory,
-          importLimit: args?.importLimit,
-        })
+        const result = await this.addMembers(String(args?.groupId || ''), { members: args?.members })
         const summary = [
-          `已向群聊「${result.group.name}」加入新成员，groupId=${result.group.id}。`,
+          `已向实时群聊「${result.group.name}」加入新成员，groupId=${result.group.id}。`,
           `成员：${result.group.members.map((m) => `${m.title}@${m.nodeName}(memberId=${m.id})`).join('；')}`,
-          ...(result.warnings.length ? [`导入警告：${result.warnings.join('；')}`] : []),
         ].join('\n')
         return { ok: true, summary, data: result }
       }
       if (action === 'send') {
-        const started = await this.sendGroupMessage(String(args?.groupId || ''), args?.text)
-        if (args?.wait === false) {
-          return { ok: true, summary: `已发送，roundId=${started.roundId}，本轮正在等待成员回复。`, data: started }
+        const result = await this.postComposerMessage(String(args?.groupId || ''), args?.text)
+        return {
+          ok: true,
+          summary: '消息已发到群聊公共输入框；所有成员对话会在各自原环境中收到并回复，回复会自动汇总到群聊。',
+          data: { message: result.message },
         }
-        const waited = await this.waitForGroupIdle(started.groupId, Math.max(30000, Number(args?.waitTimeoutMs) || 300000))
-        const round = waited.detail.activeRound
-        const done = round?.responses?.filter((r) => r.status === 'done').length || 0
-        const failed = round?.responses?.filter((r) => r.status === 'error').length || 0
-        const timedOut = waited.timedOut ? '（等待超时，仍在进行）' : ''
-        const replies = waited.detail.messages
-          .filter((m) => m.role === 'assistant' && m.roundId === started.roundId)
-          .map((m) => `【${m.memberName || '成员'}@${m.nodeName || ''}】\n${truncateText(m.text, 1400)}`)
-        const failures = (round?.responses || [])
-          .filter((r) => r.status === 'error')
-          .map((r) => `- ${r.memberName}：${r.error || '失败'}`)
-        const summary = [
-          `本轮结束：${done} 个成员回复成功，${failed} 个失败${timedOut}。roundId=${started.roundId}`,
-          ...replies,
-          ...(failures.length ? [`失败成员：\n${failures.join('\n')}`] : []),
-        ].join('\n\n')
-        return { ok: true, summary, data: waited }
       }
       return { ok: false, summary: `未知 action：${action}` }
     } catch (error) {
@@ -1495,6 +1515,6 @@ export class TailnetGroupService {
     const groupLines = st.groups?.length
       ? `群聊：\n${st.groups.map((g) => `- ${g.name} | groupId=${g.id} | ${g.memberCount} 个成员`).join('\n')}`
       : '群聊：无'
-    return `跨端群聊节点「${st.node.name}」：${listen}，${peers} 个对端节点，${groups} 个群聊。\n${peerLines}\n${groupLines}`
+    return `跨端群聊节点「${st.node.name}」：${listen}，${peers} 个对端节点，${groups} 个实时群聊，${st.bindingCount} 个本机对话绑定。\n${peerLines}\n${groupLines}`
   }
 }
