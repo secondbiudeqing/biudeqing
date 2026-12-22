@@ -6,9 +6,15 @@ Public DeepSeek Harness (DSH) plugins by [secondbiudeqing](https://github.com/se
 
 ### [dsh-tailnet-group](plugins/dsh-tailnet-group)
 
-Cross-device group chat for DSH over Tailscale. Add conversations from other DSH nodes, put them in one group, and collect sequential or parallel replies. Includes the **Settings → Tailnet group chat** page and the `tailnet_group` agent tool.
+Live shared group chat for DSH conversations over Tailscale. Every conversation stays in its own device's workspace and tool environment; the plugin connects conversations to one shared room, mirrors human messages and final assistant replies in real time, and shows a room dock under each joined conversation. Includes the **Settings → Tailnet group chat** page and the `tailnet_group` agent tool.
 
-Install from DSH after the market index refreshes: **Plugins → Discover**, search for `dsh-tailnet-group`; or install the npm package with `dsh plugin add dsh-tailnet-group`. See the [plugin README](plugins/dsh-tailnet-group/README.md) for setup and the cluster token / firewall notes.
+Install directly from this repository:
+
+```bash
+dsh plugin add "github:secondbiudeqing/biudeqing#path:/plugins/dsh-tailnet-group"
+```
+
+After the npm package and market index are available: **Plugins → Discover**, search for `dsh-tailnet-group`, or run `dsh plugin add dsh-tailnet-group`. See the [plugin README](plugins/dsh-tailnet-group/README.md) for setup, cluster token, and firewall notes. All member devices must run version 2.0.0 or newer.
 
 ## Repository topics
 
