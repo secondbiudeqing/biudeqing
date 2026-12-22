@@ -147,7 +147,6 @@ export class TailnetGroupService {
     this.polling = new Set()
     this.outboxChains = new Map()
     this.outboxRunning = new Set()
-    this.pendingAssistant = new Map()
     this.ready = Promise.resolve()
   }
 
@@ -185,7 +184,6 @@ export class TailnetGroupService {
       try { controller.abort(new Error('plugin disposed')) } catch { /* ignore */ }
     }
     this.controllers.clear()
-    this.pendingAssistant.clear()
     const server = this.listener.server
     this.listener = { ...this.listener, server: null, running: false }
     if (server) {
@@ -1044,10 +1042,6 @@ export class TailnetGroupService {
       if (!this.state || this.disposed || !session?.id || !event) return
       const sessionId = session.id
       const bindings = this.#localBindingsForSession(sessionId).filter((b) => this.#getBinding(b.roomId, b.sessionId) === b)
-      if (event.type === 'turn/start') {
-        this.pendingAssistant.delete(sessionId)
-        return
-      }
       if (!bindings.length) return
       if (event.type === 'user/message') {
         const data = event.data
@@ -1063,16 +1057,13 @@ export class TailnetGroupService {
       }
       if (event.type === 'assistant/message') {
         if (event.data?.interrupted === true) return
+        // Share every committed assistant text step immediately. Earlier versions
+        // waited for turn/end and lost progress text when a turn was aborted or
+        // produced several assistant steps before finishing.
         const text = extractText(event.data?.message?.content)
-        if (text) this.pendingAssistant.set(sessionId, { text, seq: event.seq })
-        return
-      }
-      if (event.type === 'turn/end') {
-        const pending = this.pendingAssistant.get(sessionId)
-        if (!pending) return
-        this.pendingAssistant.delete(sessionId)
+        if (!text) return
         for (const binding of bindings) {
-          this.#enqueueOutbound(binding, 'assistant', pending.text, `${sessionId}:${pending.seq}:assistant`)
+          this.#enqueueOutbound(binding, 'assistant', text, `${sessionId}:${event.seq}:assistant`)
         }
       }
     } catch (error) {

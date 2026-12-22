@@ -6,9 +6,9 @@ Tailnet live group chat connects DSH conversations on several devices to one sha
 
 - **Coordinator node**: the device that creates the room stores its members and ordered message log.
 - **Member binding**: every member device stores a local binding with the local conversation, coordinator URL, and the last synchronized message sequence.
-- **Outbound**: a bound conversation's user messages are mirrored when submitted; at the end of each turn the final assistant text is mirrored too.
+- **Outbound**: a bound conversation's user messages are mirrored when submitted; every committed assistant text message (each `assistant/message`, including progress steps in a multi-step task) is mirrored immediately as well. Text already committed before a later abort stays in the room.
 - **Inbound**: member devices poll for new messages about once per second. Human messages from other members enter the local conversation and wake its agent when the room's “auto reply” is on; agent replies, system messages, and human messages in sync-only mode are injected as context only.
-- **Loop prevention**: plugin-injected room prompts carry a `tn-room-` request prefix and are not mirrored as fresh human messages; agent replies are never turned into prompts on other members.
+- **Loop prevention**: plugin-injected room prompts carry a `tn-room-` request prefix and are not mirrored as fresh human messages; agent replies are always context-only and never wake other agents.
 
 ## Usage
 

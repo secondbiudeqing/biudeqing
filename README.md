@@ -6,7 +6,7 @@ Public DeepSeek Harness (DSH) plugins by [secondbiudeqing](https://github.com/se
 
 ### [dsh-tailnet-group](plugins/dsh-tailnet-group)
 
-Live shared group chat for DSH conversations over Tailscale. Every conversation stays in its own device's workspace and tool environment; the plugin connects conversations to one shared room, mirrors human messages and final assistant replies in real time, and shows a room dock under each joined conversation. Includes the **Settings → Tailnet group chat** page and the `tailnet_group` agent tool.
+Live shared group chat for DSH conversations over Tailscale. Every conversation stays in its own device's workspace and tool environment; the plugin connects conversations to one shared room, mirrors human messages and assistant messages in real time, and shows a room dock under each joined conversation. Includes the **Settings → Tailnet group chat** page and the `tailnet_group` agent tool.
 
 Install directly from this repository:
 

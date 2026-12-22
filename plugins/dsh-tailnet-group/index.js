@@ -14,7 +14,7 @@ export const name = 'tailnet-group'
 export const inject = ['tools', 'webServer', 'sessionController']
 
 const UI_PREFIX = '/api/dsh-tailnet-group'
-const VERSION = '2.0.0'
+const VERSION = '2.0.1'
 
 export function apply(ctx) {
   const service = new TailnetGroupService({
