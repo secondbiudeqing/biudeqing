@@ -131,7 +131,7 @@ window.__ModuleLoader__.load({
       "group.rename": "改名",
       "group.renamePlaceholder": "群聊名称",
       "group.delete": "删除群聊",
-      "group.deleteHint": "只删除群聊时间线，不会删除成员的原始 DSH 对话。",
+      "group.deleteHint": "删除群聊时间线，并自动归档本群新建的侧边栏群聊对话；不会删除你原本的 DSH 对话。",
       "group.runningNow": "进行中",
       "group.roundRunning": "本轮进行中",
       "group.roundSeq": "顺序发言",
@@ -201,6 +201,13 @@ window.__ModuleLoader__.load({
       "live.system": "系统",
       "live.newGroup": "新建群聊",
       "live.pullContext": "其他成员的人类消息会自动进入本对话并唤醒代理；代理回复仅用于同步上下文。",
+      "pull.createNew": "为每台设备新建群聊对话（显示在侧边栏）",
+      "pull.createNewHint": "勾选后会按设备各新建一个群聊对话，选中的原对话只作为历史来源，不再直接绑定。新对话会出现在对应设备的侧边栏，删除群聊时会自动归档移除。",
+      "pull.workContext": "工作上下文（可选）",
+      "pull.workContextPlaceholder": "输入群聊目标、约束、工程信息、需要对接的内容等，会写入两端新建的群聊对话。",
+      "pull.workContextHint": "只在勾选“新建群聊对话”时使用。",
+      "pull.historyHint": "创建时会自动读取所选对话最近的历史，作为工程背景带入新对话；不新建对话时，会把其他成员的历史写入各自对话作为背景。",
+      "group.groupSession": "群聊对话",
       "localNodeName": "本机",
     }
 
@@ -325,7 +332,7 @@ window.__ModuleLoader__.load({
       "group.rename": "Rename",
       "group.renamePlaceholder": "Group name",
       "group.delete": "Delete group",
-      "group.deleteHint": "Deletes only the group timeline; member DSH conversations stay untouched.",
+      "group.deleteHint": "Deletes the room timeline and archives group conversations created for this room from the sidebar; your original conversations stay untouched.",
       "group.runningNow": "Running",
       "group.roundRunning": "Round in progress",
       "group.roundSeq": "Sequential",
@@ -394,7 +401,14 @@ window.__ModuleLoader__.load({
       "live.live": "Live",
       "live.system": "System",
       "live.newGroup": "New room",
-      "live.pullContext": "Human messages from other members wake this conversation's agent; agent replies are used only as synced context.",
+      "live.pullContext": "Human messages from other members wake this conversation's agent; agent replies are used as synced visible context.",
+      "pull.createNew": "Create a new group conversation on each device (shown in sidebar)",
+      "pull.createNewHint": "When checked, one new group conversation is created per device. Selected conversations become history sources instead of being bound directly. New conversations appear in each device's sidebar and are archived automatically when the room is deleted.",
+      "pull.workContext": "Work context (optional)",
+      "pull.workContextPlaceholder": "Enter room goals, constraints, project details, or integration context; it is written into the new group conversations on each device.",
+      "pull.workContextHint": "Used only when “create new group conversations” is checked.",
+      "pull.historyHint": "Recent history from the selected conversations is imported automatically as engineering background into the new conversations; without new conversations it is written into each member conversation as background context.",
+      "group.groupSession": "Group conversation",
       "localNodeName": "Local",
     }
 
@@ -775,6 +789,8 @@ window.__ModuleLoader__.load({
       const [selected, setSelected] = useState({})
       const [groupName, setGroupName] = useState(tr("pull.groupNameDefault"))
       const [autoReply, setAutoReply] = useState(true)
+      const [createNew, setCreateNew] = useState(true)
+      const [workContext, setWorkContext] = useState("")
       const [busy, setBusy] = useState("")
       const [notice, setNotice] = useState(null)
 
@@ -794,6 +810,8 @@ window.__ModuleLoader__.load({
         setNotice(null)
         setGroupName(addTarget ? (addTarget.name || tr("pull.groupNameDefault")) : tr("pull.groupNameDefault"))
         setAutoReply(true)
+        setCreateNew(true)
+        setWorkContext("")
       }, [addTarget ? addTarget.id : "new"])
 
       const current = cache[nodeKey] || { items: [], loading: true, error: "" }
@@ -823,11 +841,11 @@ window.__ModuleLoader__.load({
           if (addTarget) {
             data = await apiRequest("/groups/" + encodeURIComponent(addTarget.id) + "/members", { method: "POST", body: { members }, timeoutMs: 240000 })
           } else {
-            data = await apiRequest("/groups", { method: "POST", body: { name: groupName.trim(), members, autoReply }, timeoutMs: 240000 })
+            data = await apiRequest("/groups", { method: "POST", body: { name: groupName.trim(), members, autoReply, createNew, workContext: createNew ? workContext : "" }, timeoutMs: 300000 })
           }
           setSelected({})
           await onRefresh()
-          onCreated(data.result.group.id, [])
+          onCreated(data.result.group.id, data.result.warnings || [])
         } catch (error) {
           setNotice({ tone: "error", text: String(error.message || error) })
         } finally { setBusy("") }
@@ -893,6 +911,28 @@ window.__ModuleLoader__.load({
                     h("input", { type: "checkbox", checked: autoReply, onChange: (e) => setAutoReply(e.target.checked), style: { accentColor: C.brand } }),
                     h("span", { style: S.h3 }, tr("live.autoReply"))),
                   h("span", { style: S.hint }, tr("live.autoReplyHint")))),
+          addTarget
+            ? null
+            : h("div", { style: S.subCard },
+                h("label", { style: S.row, cursor: "pointer" },
+                  h("input", { type: "checkbox", checked: createNew, onChange: (e) => setCreateNew(e.target.checked), style: { accentColor: C.brand } }),
+                  h("span", { style: S.h3 }, tr("pull.createNew"))),
+                h("span", { style: S.hint }, tr("pull.createNewHint")),
+                createNew
+                  ? h("div", { style: S.col },
+                      h("span", { style: S.label }, tr("pull.workContext")),
+                      h("textarea", {
+                        style: Object.assign({}, S.textarea, { minHeight: "64px" }),
+                        value: workContext,
+                        rows: 3,
+                        maxLength: 8000,
+                        placeholder: tr("pull.workContextPlaceholder"),
+                        "aria-label": tr("pull.workContext"),
+                        onChange: (e) => setWorkContext(e.target.value),
+                      }),
+                      h("span", { style: S.hint }, tr("pull.workContextHint")))
+                  : null,
+                h("span", { style: S.hint }, tr("pull.historyHint"))),
           h(Notice, { notice }),
           h("div", { style: S.wrap },
             h("span", { style: S.hint }, addTarget ? "" : tr("live.pullContext")),
@@ -1113,7 +1153,7 @@ window.__ModuleLoader__.load({
               members.length === 0
                 ? h("span", { style: S.hint }, tr("group.noMembers"))
                 : members.map((m) => h("span", { key: m.id, style: { display: "inline-flex", alignItems: "center", gap: "4px", padding: "2px 6px 2px 9px", borderRadius: "999px", border: `1px solid ${C.border}`, background: C.layer2, fontSize: "12px", lineHeight: "18px", maxWidth: "100%" } },
-                    h("span", { style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: "230px" }, title: (m.title || "") + (m.cwd ? "\n" + m.cwd : "") }, (m.title || tr("pull.noSession")) + " · " + m.nodeName),
+                    h("span", { style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: "260px" }, title: (m.title || "") + (m.cwd ? "\n" + m.cwd : "") }, (m.title || tr("pull.noSession")) + " · " + m.nodeName + (m.createdForGroup ? " · " + tr("group.groupSession") : "")),
                     h("button", { type: "button", title: tr("group.removeMember"), "aria-label": tr("group.removeMember") + "：" + (m.title || ""), disabled: !!busy, onClick: () => removeMember(m.id), style: { border: "none", background: "transparent", color: C.sub, cursor: busy ? "default" : "pointer", padding: "0 2px", font: "inherit", lineHeight: "18px", opacity: busy ? 0.4 : 1 } }, "×"))))),
 
           detailError
@@ -1182,7 +1222,9 @@ window.__ModuleLoader__.load({
         return () => { alive = false; if (timer) clearTimeout(timer) }
       }, [sessionId])
 
-      const rooms = payload && Array.isArray(payload.rooms) ? payload.rooms : []
+      const rooms = payload && Array.isArray(payload.rooms)
+        ? payload.rooms.filter((r) => r.groupSession !== true)
+        : []
       const room = rooms.find((r) => r.roomId === activeRoomId) || rooms[0] || null
 
       useEffect(() => {

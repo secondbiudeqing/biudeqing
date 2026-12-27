@@ -7,15 +7,17 @@ Tailnet live group chat connects DSH conversations on several devices to one sha
 - **Coordinator node**: the device that creates the room stores its members and ordered message log.
 - **Member binding**: every member device stores a local binding with the local conversation, coordinator URL, and the last synchronized message sequence.
 - **Outbound**: a bound conversation's user messages are mirrored when submitted; every committed assistant text message (each `assistant/message`, including progress steps in a multi-step task) is mirrored immediately as well. Text already committed before a later abort stays in the room.
-- **Inbound**: member devices poll for new messages about once per second. Human messages from other members enter the local conversation and wake its agent when the room's “auto reply” is on; agent replies, system messages, and human messages in sync-only mode are injected as context only.
-- **Loop prevention**: plugin-injected room prompts carry a `tn-room-` request prefix and are not mirrored as fresh human messages; agent replies are always context-only and never wake other agents.
+- **Inbound**: member devices poll for new messages about once per second. Human messages from other members enter the local conversation and wake its agent when the room's “auto reply” is on; agent replies, system messages, and human messages in sync-only mode are appended as visible “Tailnet group” context messages in the local conversation without waking the agent. Remote replies therefore appear directly in the sidebar group conversation and enter later model context.
+- **New group conversations**: when creating a room, “Create a new group conversation on each device” creates one ordinary DSH conversation titled `跨端群聊 · room` per involved device, attached to the source conversation's workspace (visible in the sidebar). Work context and imported history are written into the new conversation; source conversations are history sources only. Deleting the room or removing a member archives these conversations from the sidebar.
+- **History import**: creating a room reads recent history from the selected conversations and writes it into the new group conversations. Without new conversations, each bound conversation receives the other members' history as visible background context.
+- **Loop prevention**: plugin-injected room prompts carry a `tn-room-` request prefix and seed prompts carry `tn-seed-`; neither is mirrored as a fresh human message. Agent replies are context-only and never wake other agents.
 
 ## Usage
 
 1. Install and enable the plugin on every device, set the same cluster token under **Settings → Tailnet group chat → Nodes**, and add each other's Tailscale addresses.
-2. Under **Join conversations**, pick local or remote conversations, name the room, and choose whether human messages from other members wake this conversation's agent. Remote conversations receive a binding as soon as the room is created.
-3. Open any joined conversation; a **Tailnet group** dock appears under its composer. Expand it to see live messages and send a public room message.
-4. Chat normally in a member conversation: your message appears in the room and other members; their agents work in their own environments and mirror final replies back.
+2. Under **Join conversations**, pick local or remote conversations and name the room. “Create a new group conversation on each device” is checked by default; you can enter optional work context. On creation, each involved device gets a new `跨端群聊 · room` conversation in its sidebar, seeded with work context and imported history from the selected conversations. Unchecking it binds the selected conversations directly and imports other members' history as background.
+3. The new group conversation is the shared room: open it from the sidebar and chat normally. Remote messages and replies appear visibly in the same conversation; new group conversations do not show an extra room dock. Directly bound legacy conversations still show the **Tailnet group** dock.
+4. Your message enters the local context once and is mirrored to other members once; replies from the other end are written back visibly and enter later context.
 5. The settings page's **Live rooms** tab provides the same timeline, public composer, member management, and auto-reply switch.
 
 ## Conversation dock
@@ -28,8 +30,8 @@ Tailnet live group chat connects DSH conversations on several devices to one sha
 ## Scope and limits
 
 - The peer API listens on `0.0.0.0:8791` by default and authenticates with a Bearer cluster token. Restrict it to your own devices with Tailscale ACLs.
-- Room messages go only to members of that room. Deleting a room or removing a member notifies that device to drop its binding; if the device is offline, its binding cleans itself up after a 404 from its next poll.
+- Room messages go only to members of that room. Deleting a room or removing a member notifies that device to drop its binding and archives any group conversation created for the room; if the device is offline, its binding cleans itself up after a 404 from its next poll and archives that group conversation.
 - A room holds up to 24 members. If a bound conversation is archived or deleted, inbound delivery fails and the error appears in settings/dock.
-- Inbound human messages are admitted with `sessionController.prompt` (visible as a user message in the target conversation); inbound context uses `agent.inject` for the next admitted model step and requires a live Agent for that session. Messages for non-live sessions remain visible in the room timeline and dock only.
+- Inbound human messages are admitted with `sessionController.prompt` (visible as a user message in the target conversation); inbound context is appended with `Session.append('user/message', …, { surfaceOp: 'append' })` as a visible user-role context message and enters later model context; cold conversations are resumed with `resolveAgent` when needed. Undeliverable messages stay in the local pending queue and retry.
 - The coordinator must be online to synchronize messages; members keep their bindings, show offline state, and resume polling when it returns.
 - Upgrading from 1.x does not migrate old rooms because 1.x was a prompt-broadcast model without live bindings. The old file is backed up as `$DSH_HOME/tailnet-group.json.v1.bak`.

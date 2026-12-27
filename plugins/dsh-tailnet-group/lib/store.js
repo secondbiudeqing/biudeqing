@@ -84,6 +84,7 @@ function normalizeMember(raw) {
     title: str(raw.title, '未命名对话', 200),
     cwd: str(raw.cwd, '', 500),
     joinedAt: str(raw.joinedAt, nowIso(), 60),
+    createdForGroup: raw.createdForGroup === true,
   }
 }
 
@@ -119,6 +120,7 @@ export function normalizeMemberSummary(raw) {
     nodeName: str(raw.nodeName, '', 80),
     nodeId: str(raw.nodeId, '', 100),
     nodeKey: str(raw.nodeKey, '', 100),
+    createdForGroup: raw.createdForGroup === true,
   }
 }
 
@@ -185,6 +187,7 @@ function normalizeBinding(raw) {
     coordinatorNodeId: str(raw.coordinatorNodeId, '', 100),
     coordinatorName: str(raw.coordinatorName, '节点', 80),
     local: raw.local === true,
+    createdForGroup: raw.createdForGroup === true,
     memberId: str(raw.memberId, '', 80),
     nodeId: str(raw.nodeId, '', 100),
     sessionId,

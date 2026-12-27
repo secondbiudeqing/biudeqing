@@ -28,11 +28,15 @@ import {
 import { extractText, truncateText } from './prompt.js'
 import { discoverTailscale, localTailscaleIps } from './tailnet.js'
 
-export const PROTOCOL_VERSION = 2
+export const PROTOCOL_VERSION = 3
 export const SERVICE_TAG = 'dsh-tailnet-group'
 const MAX_BODY_BYTES = 1024 * 1024
 const RELAY_PREFIX = 'tn-room-'
-const CONTEXT_PREFIX = 'tnctx-'
+const SEED_PREFIX = 'tn-seed-'
+const MIN_PEER_VERSION = '2.1.0'
+const MAX_HISTORY_MESSAGES = 8
+const MAX_HISTORY_CHARS = 9000
+const MAX_WORK_CONTEXT_CHARS = 8000
 
 export class ServiceError extends Error {
   constructor(status, code, message) {
@@ -125,15 +129,32 @@ function messageFromRaw(raw, seq) {
   return m
 }
 
+function isInternalRequestId(rpcId) {
+  const id = String(rpcId || '')
+  return id.startsWith(RELAY_PREFIX) || id.startsWith(SEED_PREFIX)
+}
+
+function freezeMessage(text, sourceKind = 'tailnet-group') {
+  return Object.freeze({
+    id: crypto.randomUUID(),
+    role: 'user',
+    content: Object.freeze([Object.freeze({ type: 'text', text })]),
+    source: Object.freeze({ kind: sourceKind }),
+  })
+}
+
 export class TailnetGroupService {
   constructor(options) {
     if (!options?.sessionController) throw new Error('TailnetGroupService requires sessionController')
     this.sessionController = options.sessionController
     this.agents = options.agents ?? null
+    this.sessions = options.sessions ?? null
+    this.workspaceRegistry = options.workspaceRegistry ?? null
+    this.workspaceController = options.workspaceController ?? null
     this.sessionQuery = options.sessionQuery ?? null
     this.dataFile = options.dataFile
     if (!this.dataFile) throw new Error('TailnetGroupService requires dataFile')
-    this.version = options.version || '2.0.0'
+    this.version = options.version || '2.1.0'
     this.fetchImpl = options.fetchImpl || globalThis.fetch
     this.discoverImpl = options.discoverImpl || discoverTailscale
     this.logger = options.logger || console
@@ -322,6 +343,7 @@ export class TailnetGroupService {
       autoReply: group.autoReply !== false, seq: group.seq, memberCount: group.members.length,
       members: group.members.map((m) => ({
         id: m.id, title: m.title, nodeName: m.nodeName, nodeKey: m.nodeKey, sessionId: m.sessionId, cwd: m.cwd,
+        createdForGroup: m.createdForGroup === true,
       })),
       messageCount: group.messages.length,
       lastMessageAt: last ? last.ts : '',
@@ -439,7 +461,7 @@ export class TailnetGroupService {
       throw new ServiceError(502, 'peer-test-failed', errorMessage(error) || '节点连通性测试失败')
     }
     if (Number(ping.protocol) < PROTOCOL_VERSION) {
-      throw new ServiceError(502, 'peer-version', `节点「${ping.name || draftPeer.name}」的插件版本较旧，请先升级到 2.0.0 再添加`)
+      throw new ServiceError(502, 'peer-version', `节点「${ping.name || draftPeer.name}」的插件版本较旧，请先升级到 ${MIN_PEER_VERSION} 再添加`)
     }
     const at = nowIso()
     const peer = {
@@ -471,7 +493,7 @@ export class TailnetGroupService {
     try {
       const ping = await this.#peerFetch(peer, '/v1/ping', { timeoutMs: 7000 })
       const old = Number(ping.protocol) < PROTOCOL_VERSION
-      const message = old ? '对端插件版本较旧，请升级到 2.0.0' : '连接成功'
+      const message = old ? `对端插件版本较旧，请升级到 ${MIN_PEER_VERSION}` : '连接成功'
       peer.lastTest = { ok: !old, at, message }
       if (ping.nodeId) peer.nodeId = String(ping.nodeId)
       this.#save()
@@ -557,6 +579,7 @@ export class TailnetGroupService {
     return {
       id: member.id, sessionId: member.sessionId, title: member.title,
       nodeName: member.nodeName, nodeId: member.nodeId || '', nodeKey: member.nodeKey || '',
+      createdForGroup: member.createdForGroup === true,
     }
   }
 
@@ -582,6 +605,16 @@ export class TailnetGroupService {
     return this.state.bindings.length !== before
   }
 
+  #removeBindingAndArchive(binding) {
+    if (!binding) return false
+    const created = binding.createdForGroup === true
+    const removed = this.#removeBinding(binding.roomId, binding.sessionId)
+    if (created) {
+      void this.#archiveLocalSession(binding.sessionId).catch(() => {})
+    }
+    return removed
+  }
+
   #removeLocalBindingsForRoom(roomId) {
     this.state.bindings = this.state.bindings.filter((b) => !(b.roomId === roomId && b.local === true))
   }
@@ -596,6 +629,7 @@ export class TailnetGroupService {
       coordinatorNodeId: this.state.nodeId,
       coordinatorName: this.state.config.name,
       local: true,
+      createdForGroup: member.createdForGroup === true,
       memberId: member.id,
       nodeId: member.nodeId || this.state.nodeId,
       sessionId: member.sessionId,
@@ -673,6 +707,7 @@ export class TailnetGroupService {
       memberId: member.id,
       sessionId: member.sessionId,
       nodeId: member.nodeId || '',
+      createdForGroup: member.createdForGroup === true,
       autoReply: group.autoReply !== false,
       lastSeq: group.seq,
       totalMessages: group.messages.length,
@@ -687,21 +722,279 @@ export class TailnetGroupService {
     await this.#peerFetch(peer, '/v1/rooms/join', { method: 'POST', body: this.#joinBody(group, member), timeoutMs: 15000 })
   }
 
-  async #leaveRemoteMember(group, member) {
+  async #leaveRemoteMember(group, member, archive = false) {
     try {
       const peer = this.#peer(member.nodeKey)
-      await this.#peerFetch(peer, '/v1/rooms/leave', { method: 'POST', body: { roomId: group.id, sessionId: member.sessionId }, timeoutMs: 8000 })
+      await this.#peerFetch(peer, '/v1/rooms/leave', {
+        method: 'POST', timeoutMs: 8000,
+        body: { roomId: group.id, sessionId: member.sessionId, archive: archive === true },
+      })
     } catch { /* offline peers clean up through their own poll 404 */ }
   }
 
+  // ── Local workspace/session helpers (sidebar group conversations) ─
+
+  async #pickLocalWorkspace(sourceSessionIds, preferredCwd) {
+    const registry = this.workspaceRegistry
+    if (!registry || typeof registry.list !== 'function') return null
+    let workspaces = []
+    try { workspaces = registry.list() || [] } catch { workspaces = [] }
+    for (const id of sourceSessionIds || []) {
+      const found = workspaces.find((w) => Array.isArray(w.sessionIds) && w.sessionIds.includes(id))
+      if (found) return found
+    }
+    const normalize = (value) => String(value || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+    if (preferredCwd) {
+      const wanted = normalize(preferredCwd)
+      const byPath = workspaces.find((w) => normalize(w.path) === wanted)
+      if (byPath) return byPath
+      if (typeof registry.create === 'function') {
+        try { return await registry.create(preferredCwd) } catch { /* fall through */ }
+      }
+    }
+    return workspaces[0] || null
+  }
+
+  async #createLocalGroupSession(roomName, sourceSessionIds, preferredCwd) {
+    if (typeof this.sessionController.create !== 'function') throw new ServiceError(501, 'no-session-create', '当前 DSH 不支持新建对话')
+    const workspace = await this.#pickLocalWorkspace(sourceSessionIds, preferredCwd)
+    let created
+    if (workspace) created = await this.sessionController.create({ workspaceId: workspace.id })
+    else if (preferredCwd) created = await this.sessionController.create({ cwd: preferredCwd })
+    else created = await this.sessionController.create({})
+    const sessionId = created?.sessionId
+    if (!sessionId) throw new ServiceError(502, 'session-create-failed', 'DSH 没有返回新对话 ID')
+    const title = `跨端群聊 · ${roomName}`.slice(0, 120)
+    try {
+      if (typeof this.sessionController.rename === 'function') {
+        await this.sessionController.rename({ sessionId, title })
+      }
+    } catch { /* title may be auto-generated later; the session still exists */ }
+    return {
+      sessionId,
+      title,
+      cwd: workspace?.path || preferredCwd || '',
+      workspaceId: workspace?.id || '',
+      nodeId: this.state.nodeId,
+      nodeName: this.state.config.name,
+    }
+  }
+
+  async #archiveLocalSession(sessionId) {
+    try {
+      if (this.workspaceRegistry && typeof this.workspaceRegistry.archiveSession === 'function') {
+        await this.workspaceRegistry.archiveSession(sessionId, { stopActivity: true })
+        return true
+      }
+    } catch (error) {
+      this.logger?.warn?.(`[dsh-tailnet-group] 归档群聊对话 ${sessionId} 失败：` + errorMessage(error))
+    }
+    try {
+      if (this.workspaceController && typeof this.workspaceController.archiveSession === 'function') {
+        await this.workspaceController.archiveSession({ sessionId, stopActivity: true })
+        return true
+      }
+    } catch (error) {
+      this.logger?.warn?.(`[dsh-tailnet-group] 归档群聊对话 ${sessionId} 失败：` + errorMessage(error))
+    }
+    return false
+  }
+
+  async #promptLocalSeed(sessionId, seedText, requestId) {
+    const raw = String(requestId || `${SEED_PREFIX}${crypto.randomUUID()}`)
+    const id = raw.startsWith(SEED_PREFIX) ? raw : `${SEED_PREFIX}${raw}`
+    await this.sessionController.prompt({
+      requestId: id, sessionId, mode: 'queue',
+      content: [{ type: 'text', text: seedText }],
+    }, AbortSignal.timeout(20000))
+  }
+
+  async #appendVisibleText(sessionId, text) {
+    let agent = this.agents && typeof this.agents.get === 'function' ? this.agents.get(sessionId) : undefined
+    if (!agent) {
+      try {
+        const resolved = await this.sessionController.resolveAgent(sessionId)
+        if (resolved && resolved.error) {
+          const error = new Error(String(resolved.error.message || resolved.error.code || '无法打开对话'))
+          error.code = resolved.error.code
+          throw error
+        }
+        agent = resolved?.agent
+      } catch (error) {
+        const wrapped = new Error(`打开目标对话失败：${errorMessage(error)}`)
+        wrapped.code = error?.code
+        throw wrapped
+      }
+    }
+    const session = (agent && agent.session) || (this.sessions && typeof this.sessions.get === 'function' ? this.sessions.get(sessionId) : undefined)
+    if (session && typeof session.append === 'function') {
+      session.append('user/message', freezeMessage(text), { surfaceOp: 'append' })
+      return true
+    }
+    if (agent && typeof agent.inject === 'function') {
+      agent.inject(freezeMessage(text))
+      return true
+    }
+    throw new Error('目标对话当前不可写入')
+  }
+
+  async #localHistory(sessionId, limit = MAX_HISTORY_MESSAGES) {
+    const maxMessages = Math.max(1, Math.min(100, Math.trunc(Number(limit)) * 2 || MAX_HISTORY_MESSAGES * 2))
+    let result
+    try {
+      result = await this.sessionController.events({
+        address: { kind: 'session', sessionId },
+        maxMessages,
+      }, AbortSignal.timeout(20000))
+    } catch (error) {
+      const wrapped = new Error(`读取对话历史失败：${errorMessage(error)}`)
+      wrapped.code = error?.code
+      throw wrapped
+    }
+    const records = Array.isArray(result?.records) ? result.records : []
+    const out = []
+    for (const record of records) {
+      const event = record?.event ?? record
+      if (!event || typeof event !== 'object') continue
+      if (event.type === 'user/message') {
+        const source = event.data?.source
+        if (source?.kind !== 'user') continue
+        if (isInternalRequestId(source?.rpcId)) continue
+        const text = extractText(event.data?.content)
+        if (text) out.push({ role: 'user', text, time: Number(event.time) || 0, seq: Number(event.seq) || 0 })
+      } else if (event.type === 'assistant/message') {
+        if (event.data?.interrupted === true) continue
+        const text = extractText(event.data?.message?.content)
+        if (text) out.push({ role: 'assistant', text, time: Number(event.time) || 0, seq: Number(event.seq) || 0 })
+      }
+    }
+    return out.slice(-Math.max(1, Math.trunc(Number(limit)) || MAX_HISTORY_MESSAGES))
+  }
+
+  async #historyForKey(nodeKey, sessionId, limit = MAX_HISTORY_MESSAGES) {
+    if (nodeKey === 'local') return this.#localHistory(sessionId, limit)
+    const peer = this.#peer(nodeKey)
+    const data = await this.#peerFetch(peer, `/v1/sessions/${encodeURIComponent(sessionId)}/history?limit=${Math.max(1, Math.min(30, Number(limit) || MAX_HISTORY_MESSAGES))}`, { timeoutMs: 20000 })
+    return Array.isArray(data.items) ? data.items : []
+  }
+
+  async #collectSourceHistories(sources) {
+    const map = new Map()
+    const warnings = []
+    await Promise.all(sources.map(async (source) => {
+      const key = `${source.nodeKey}::${source.sessionId}`
+      try {
+        map.set(key, await this.#historyForKey(source.nodeKey, source.sessionId, MAX_HISTORY_MESSAGES))
+      } catch (error) {
+        map.set(key, [])
+        warnings.push(`未能读取「${source.title}」的历史：${errorMessage(error)}`)
+      }
+    }))
+    return { map, warnings }
+  }
+
+  #buildHistoryDigest(sources, histories, excludeKey = '') {
+    const sections = []
+    for (const source of sources) {
+      const key = `${source.nodeKey}::${source.sessionId}`
+      if (excludeKey && key === excludeKey) continue
+      const items = histories.get(key) || []
+      if (!items.length) continue
+      const lines = [`### ${source.title}（${source.nodeName}）`]
+      for (const item of items) {
+        const text = truncateText(String(item.text || '').trim(), 1000)
+        if (!text) continue
+        lines.push(`[${item.role === 'assistant' ? '助手' : '用户'}] ${text}`)
+      }
+      if (lines.length > 1) sections.push(lines.join('\n'))
+    }
+    let digest = sections.join('\n\n')
+    if (digest.length > MAX_HISTORY_CHARS) digest = `…（较早历史已省略）\n${digest.slice(digest.length - MAX_HISTORY_CHARS + 12)}`
+    return digest
+  }
+
+  #buildSeedPrompt(roomName, workContext, historyDigest) {
+    const work = truncateText(String(workContext || '').trim(), MAX_WORK_CONTEXT_CHARS)
+    return [
+      `【跨端群聊 · ${roomName}】`,
+      '你现在位于这个跨设备实时群聊的「本端群聊对话」。你的工作区、权限和工具仍然在这台设备原来的环境里；群聊里的其他成员是其他设备上的对话，也各自在自己的原环境里工作。',
+      '【群聊协作方式】\n- 群里的人类消息会实时同步到各个成员对话；你和其他成员的助手回复也会以“跨端群聊”消息同步到彼此的对话中。\n- 你的回复会自动同步到群聊；请基于当前设备的原工作区与工具实际处理问题，需要其他设备配合时在回复中明确说明。\n- 这是新群聊的初始化上下文；先阅读下面的工作上下文和历史背景，再决定下一步。',
+      work ? `【工作上下文】\n${work}` : '',
+      historyDigest ? `【自动导入的历史背景（来自用户选中的对话）】\n${historyDigest}` : '',
+      '请先用简短的一段话概括你理解的工程对接环境、当前进展与下一步建议（使用用户使用的语言），然后继续参与群聊。',
+    ].filter(Boolean).join('\n\n')
+  }
+
   // ── Group management ──────────────────────────────────────────────
+
+  async #archiveRemoteSession(nodeKey, sessionId) {
+    try {
+      const peer = this.#peer(nodeKey)
+      await this.#peerFetch(peer, '/v1/group-session/archive', {
+        method: 'POST', timeoutMs: 10000, body: { sessionId },
+      })
+    } catch (error) {
+      this.logger?.warn?.('[dsh-tailnet-group] 归档远端群聊对话失败：' + errorMessage(error))
+    }
+  }
+
+  async #removeCreatedSession(nodeKey, sessionId) {
+    if (nodeKey === 'local') await this.#archiveLocalSession(sessionId)
+    else await this.#archiveRemoteSession(nodeKey, sessionId)
+  }
 
   async createGroup(input) {
     await this.ready
     const body = input && typeof input === 'object' ? input : {}
     const name = String(body.name || '跨端群聊').trim().slice(0, 120) || '跨端群聊'
     const requested = this.#normalizeMembersInput(body.members)
-    const members = await this.#resolveMembers(requested)
+    const sources = await this.#resolveMembers(requested)
+    const createNew = body.createNew === true
+    const workContext = String(body.workContext || '').trim()
+    const { map: histories, warnings } = await this.#collectSourceHistories(sources)
+    const createdMembers = []
+    let members = sources
+    if (createNew) {
+      members = []
+      try {
+        const byNode = new Map()
+        for (const source of sources) {
+          if (!byNode.has(source.nodeKey)) byNode.set(source.nodeKey, [])
+          byNode.get(source.nodeKey).push(source)
+        }
+        for (const [nodeKey, nodeSources] of byNode) {
+          const first = nodeSources[0]
+          let created
+          if (nodeKey === 'local') {
+            created = await this.#createLocalGroupSession(name, nodeSources.map((s) => s.sessionId), first.cwd || '')
+          } else {
+            const peer = this.#peer(nodeKey)
+            const data = await this.#peerFetch(peer, '/v1/group-session/create', {
+              method: 'POST', timeoutMs: 30000,
+              body: { roomName: name, sourceSessionIds: nodeSources.map((s) => s.sessionId), preferredCwd: first.cwd || '' },
+            })
+            created = data.session
+            if (!created || !created.sessionId) throw new ServiceError(502, 'session-create-failed', `节点「${peer.name}」没有返回新对话 ID`)
+          }
+          const member = {
+            id: newId('member'),
+            nodeKey,
+            nodeId: nodeKey === 'local' ? this.state.nodeId : (this.#peer(nodeKey).nodeId || ''),
+            nodeName: nodeKey === 'local' ? this.state.config.name : this.#peer(nodeKey).name,
+            sessionId: created.sessionId,
+            title: created.title || `跨端群聊 · ${name}`,
+            cwd: created.cwd || first.cwd || '',
+            joinedAt: nowIso(),
+            createdForGroup: true,
+          }
+          createdMembers.push(member)
+          members.push(member)
+        }
+      } catch (error) {
+        for (const member of createdMembers) await this.#removeCreatedSession(member.nodeKey, member.sessionId)
+        throw new ServiceError(error.status || 502, 'session-create-failed', `新建群聊对话失败：${errorMessage(error)}`)
+      }
+    }
     const now = nowIso()
     const group = {
       id: newId('group'), name, createdAt: now, updatedAt: now,
@@ -720,13 +1013,61 @@ export class TailnetGroupService {
         remoteJoined.push(member)
       }
     } catch (error) {
-      for (const member of remoteJoined) await this.#leaveRemoteMember(group, member)
-      this.#removeLocalBindingsForRoom(group.id)
+      for (const member of remoteJoined) await this.#leaveRemoteMember(group, member, member.createdForGroup === true)
+      for (const member of members) {
+        if (member.nodeKey === 'local') this.#removeBinding(group.id, member.sessionId)
+        if (member.createdForGroup && member.nodeKey !== 'local') await this.#archiveRemoteSession(member.nodeKey, member.sessionId)
+      }
+      for (const member of createdMembers) {
+        if (member.nodeKey === 'local') await this.#archiveLocalSession(member.sessionId)
+      }
       this.state.groups = this.state.groups.filter((g) => g.id !== group.id)
       this.#save()
       throw new ServiceError(error.status || 502, 'join-failed', `对话「${joining?.title || ''}」所在节点加入实时群聊失败：${errorMessage(error)}`)
     }
-    return { group: jsonClone(group) }
+
+    if (createNew) {
+      const historyDigest = this.#buildHistoryDigest(sources, histories)
+      const seedText = this.#buildSeedPrompt(name, workContext, historyDigest)
+      for (const member of members) {
+        const requestId = `${SEED_PREFIX}${crypto.randomUUID()}`
+        try {
+          if (member.nodeKey === 'local') {
+            await this.#promptLocalSeed(member.sessionId, seedText, requestId)
+          } else {
+            const peer = this.#peer(member.nodeKey)
+            await this.#peerFetch(peer, '/v1/group-session/seed', {
+              method: 'POST', timeoutMs: 25000,
+              body: { sessionId: member.sessionId, seedText, requestId },
+            })
+          }
+        } catch (error) {
+          warnings.push(`未能把工作上下文发送给「${member.title}@${member.nodeName}」：${errorMessage(error)}`)
+        }
+      }
+      this.#save()
+    } else {
+      for (const member of members) {
+        const ownKey = `${member.nodeKey}::${member.sessionId}`
+        const digest = this.#buildHistoryDigest(sources, histories, ownKey)
+        if (!digest) continue
+        const contextText = `【跨端群聊 · ${name} · 工程背景导入】\n下面是同群其他成员对话最近的历史记录，供你快速熟悉群聊工程对接环境（这是背景上下文，不需要单独回复）：\n\n${digest}`
+        try {
+          if (member.nodeKey === 'local') {
+            await this.#appendVisibleText(member.sessionId, contextText)
+          } else {
+            const peer = this.#peer(member.nodeKey)
+            await this.#peerFetch(peer, '/v1/sessions/context', {
+              method: 'POST', timeoutMs: 20000,
+              body: { sessionId: member.sessionId, text: contextText },
+            })
+          }
+        } catch (error) {
+          warnings.push(`未能把群聊工程背景写入「${member.title}@${member.nodeName}」：${errorMessage(error)}`)
+        }
+      }
+    }
+    return { group: jsonClone(group), warnings }
   }
 
   async addMembers(groupId, input) {
@@ -771,11 +1112,12 @@ export class TailnetGroupService {
     const group = this.#group(groupId)
     const member = group.members.find((m) => m.id === memberId)
     if (!member) throw new ServiceError(404, 'member-not-found', '找不到该群成员')
-    if (member.nodeKey !== 'local') await this.#leaveRemoteMember(group, member)
+    if (member.nodeKey !== 'local') await this.#leaveRemoteMember(group, member, member.createdForGroup === true)
     this.#removeBinding(group.id, member.sessionId)
     group.members = group.members.filter((m) => m.id !== memberId)
     group.updatedAt = nowIso()
     this.#save()
+    if (member.createdForGroup) await this.#removeCreatedSession(member.nodeKey, member.sessionId)
     return { group: jsonClone(group) }
   }
 
@@ -803,13 +1145,19 @@ export class TailnetGroupService {
   async deleteGroup(groupId) {
     await this.ready
     const group = this.#group(groupId)
+    const createdMembers = group.members.filter((m) => m.createdForGroup === true)
     for (const member of group.members) {
-      if (member.nodeKey !== 'local') await this.#leaveRemoteMember(group, member)
+      if (member.nodeKey !== 'local') await this.#leaveRemoteMember(group, member, member.createdForGroup === true)
     }
     this.#removeLocalBindingsForRoom(group.id)
     this.state.groups = this.state.groups.filter((g) => g.id !== group.id)
     this.#save()
-    return { removed: groupId }
+    const archivedSessions = []
+    for (const member of createdMembers) {
+      await this.#removeCreatedSession(member.nodeKey, member.sessionId)
+      archivedSessions.push(member.sessionId)
+    }
+    return { removed: groupId, archivedSessions }
   }
 
   // ── Room messages ────────────────────────────────────────────────
@@ -883,7 +1231,7 @@ export class TailnetGroupService {
     if (binding.local) {
       const group = this.state.groups.find((g) => g.id === binding.roomId)
       if (!group) {
-        this.#removeBinding(binding.roomId, binding.sessionId)
+        this.#removeBindingAndArchive(binding)
         this.#save()
         return
       }
@@ -900,7 +1248,7 @@ export class TailnetGroupService {
         items = Array.isArray(data.items) ? data.items : []
       } catch (error) {
         if ([403, 404, 410].includes(error.status)) {
-          this.#removeBinding(binding.roomId, binding.sessionId)
+          this.#removeBindingAndArchive(binding)
           this.#save()
           return
         }
@@ -1032,7 +1380,7 @@ export class TailnetGroupService {
       }
       return true
     }
-    return this.#injectContext(binding, text)
+    return this.#appendVisibleText(binding.sessionId, text)
   }
 
   // ── Outbound from the local conversation ─────────────────────────
@@ -1047,7 +1395,7 @@ export class TailnetGroupService {
         const data = event.data
         if (data?.source?.kind !== 'user') return
         const rpcId = String(data.source?.rpcId || '')
-        if (rpcId.startsWith(RELAY_PREFIX)) return
+        if (isInternalRequestId(rpcId)) return
         const text = extractText(data.content)
         if (!text) return
         for (const binding of bindings) {
@@ -1119,8 +1467,8 @@ export class TailnetGroupService {
             item.attempts = (item.attempts || 0) + 1
             item.nextAttemptAt = Date.now() + Math.min(30000, 1000 * Math.pow(2, Math.min(item.attempts, 5)))
             current.lastError = `同步到群聊失败：${errorMessage(error)}`
-            if (!current.local && [403, 404, 410].includes(error.status)) {
-              this.#removeBinding(current.roomId, current.sessionId)
+            if ([403, 404, 410].includes(error.status)) {
+              this.#removeBindingAndArchive(current)
             }
             this.#save()
           }
@@ -1199,7 +1547,8 @@ export class TailnetGroupService {
         if (!group) continue
         rooms.push({
           roomId: group.id, name: group.name, autoReply: group.autoReply !== false,
-          local: true, connected: true, lastError: binding.lastError || '', memberId: binding.memberId,
+          local: true, groupSession: binding.createdForGroup === true,
+          connected: true, lastError: binding.lastError || '', memberId: binding.memberId,
           coordinatorUrl: binding.coordinatorUrl,
           members: group.members.map((m) => this.#memberSummary(m)),
           messages: jsonClone(group.messages.slice(-60)), seq: group.seq,
@@ -1208,7 +1557,8 @@ export class TailnetGroupService {
       } else {
         rooms.push({
           roomId: binding.roomId, name: binding.roomName, autoReply: binding.autoReply !== false,
-          local: false, connected: binding.connected !== false, lastError: binding.lastError || '', memberId: binding.memberId,
+          local: false, groupSession: binding.createdForGroup === true,
+          connected: binding.connected !== false, lastError: binding.lastError || '', memberId: binding.memberId,
           coordinatorUrl: binding.coordinatorUrl,
           members: jsonClone(binding.members),
           messages: jsonClone(binding.messages.slice(-60)), seq: binding.lastSeq,
@@ -1297,6 +1647,7 @@ export class TailnetGroupService {
           coordinatorNodeId: String(body.coordinatorNodeId || ''),
           coordinatorName: String(body.coordinatorName || '节点').slice(0, 80),
           local: false,
+          createdForGroup: body.createdForGroup === true,
           memberId,
           nodeId: String(body.nodeId || ''),
           sessionId,
@@ -1320,11 +1671,56 @@ export class TailnetGroupService {
       }
       if (req.method === 'POST' && pathname === '/v1/rooms/leave') {
         const body = await readBody(req)
-        const removed = this.#removeBinding(String(body.roomId || ''), String(body.sessionId || ''))
+        const roomId = String(body.roomId || '')
+        const sessionId = String(body.sessionId || '')
+        const binding = this.#getBinding(roomId, sessionId)
+        const removed = this.#removeBinding(roomId, sessionId)
         if (removed) this.#save()
+        if (binding && (body.archive === true || binding.createdForGroup === true)) {
+          await this.#archiveLocalSession(sessionId)
+        }
         return sendJson(res, 200, { ok: true, service: SERVICE_TAG, removed })
       }
-      let match = /^\/v1\/rooms\/([^/]+)\/events$/.exec(pathname)
+      if (req.method === 'POST' && pathname === '/v1/group-session/create') {
+        const body = await readBody(req)
+        const roomName = String(body.roomName || '跨端群聊').trim().slice(0, 120) || '跨端群聊'
+        const sourceSessionIds = Array.isArray(body.sourceSessionIds)
+          ? body.sourceSessionIds.map((s) => String(s)).filter(Boolean).slice(0, 40)
+          : []
+        const preferredCwd = typeof body.preferredCwd === 'string' ? body.preferredCwd : ''
+        const session = await this.#createLocalGroupSession(roomName, sourceSessionIds, preferredCwd)
+        return sendJson(res, 200, { ok: true, service: SERVICE_TAG, session })
+      }
+      if (req.method === 'POST' && pathname === '/v1/group-session/seed') {
+        const body = await readBody(req)
+        const sessionId = String(body.sessionId || '')
+        const seedText = String(body.seedText || '')
+        if (!sessionId || !seedText.trim()) throw new ServiceError(400, 'bad-seed', '缺少新群聊对话的初始化参数')
+        await this.#promptLocalSeed(sessionId, seedText, body.requestId ? String(body.requestId) : undefined)
+        return sendJson(res, 200, { ok: true, service: SERVICE_TAG })
+      }
+      if (req.method === 'POST' && pathname === '/v1/group-session/archive') {
+        const body = await readBody(req)
+        const sessionId = String(body.sessionId || '')
+        if (!sessionId) throw new ServiceError(400, 'bad-session', '缺少对话 ID')
+        const archived = await this.#archiveLocalSession(sessionId)
+        return sendJson(res, 200, { ok: true, service: SERVICE_TAG, archived })
+      }
+      if (req.method === 'POST' && pathname === '/v1/sessions/context') {
+        const body = await readBody(req)
+        const sessionId = String(body.sessionId || '')
+        const text = String(body.text || '')
+        if (!sessionId || !text.trim()) throw new ServiceError(400, 'bad-context', '缺少上下文内容')
+        await this.#appendVisibleText(sessionId, text)
+        return sendJson(res, 200, { ok: true, service: SERVICE_TAG })
+      }
+      let match = /^\/v1\/sessions\/([^/]+)\/history$/.exec(pathname)
+      if (req.method === 'GET' && match) {
+        const sessionId = decodeURIComponent(match[1])
+        const limit = Math.max(1, Math.min(30, Number(url.searchParams.get('limit')) || MAX_HISTORY_MESSAGES))
+        return sendJson(res, 200, { ok: true, items: await this.#localHistory(sessionId, limit) })
+      }
+      match = /^\/v1\/rooms\/([^/]+)\/events$/.exec(pathname)
       if (req.method === 'GET' && match) {
         const group = this.#group(decodeURIComponent(match[1]))
         const memberId = url.searchParams.get('memberId') || ''
@@ -1466,11 +1862,17 @@ export class TailnetGroupService {
         return { ok: true, summary, data: { group } }
       }
       if (action === 'create_group') {
-        const result = await this.createGroup({ name: args?.name, members: args?.members, autoReply: args?.autoReply })
+        const result = await this.createGroup({
+          name: args?.name, members: args?.members, autoReply: args?.autoReply,
+          createNew: args?.createNew === true, workContext: args?.workContext,
+        })
+        const created = result.group.members.filter((m) => m.createdForGroup).length
         const summary = [
           `已创建实时群聊「${result.group.name}」，groupId=${result.group.id}，成员对话会在各自设备原环境中运行并实时同步消息。`,
+          created ? `已在 ${created} 台设备新建群聊对话并放入侧边栏，已导入所选对话历史。` : '',
           `成员：${result.group.members.map((m) => `${m.title}@${m.nodeName}(memberId=${m.id})`).join('；')}`,
-        ].join('\n')
+          ...(result.warnings && result.warnings.length ? [`初始化警告：${result.warnings.join('；')}`] : []),
+        ].filter(Boolean).join('\n')
         return { ok: true, summary, data: result }
       }
       if (action === 'add_members') {

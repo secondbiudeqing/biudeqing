@@ -14,12 +14,15 @@ export const name = 'tailnet-group'
 export const inject = ['tools', 'webServer', 'sessionController']
 
 const UI_PREFIX = '/api/dsh-tailnet-group'
-const VERSION = '2.0.1'
+const VERSION = '2.1.0'
 
 export function apply(ctx) {
   const service = new TailnetGroupService({
     sessionController: ctx.sessionController,
     agents: typeof ctx.get === 'function' ? ctx.get('agents') : undefined,
+    sessions: typeof ctx.get === 'function' ? ctx.get('sessions') : undefined,
+    workspaceRegistry: typeof ctx.get === 'function' ? ctx.get('workspaceRegistry') : undefined,
+    workspaceController: typeof ctx.get === 'function' ? ctx.get('workspaceController') : undefined,
     sessionQuery: typeof ctx.get === 'function' ? ctx.get('sessionQuery') : undefined,
     dataFile: stateFilePath(),
     version: VERSION,
@@ -58,6 +61,8 @@ export function apply(ctx) {
         groupId: { type: 'string', description: '群聊 ID（get_group / add_members / send）。' },
         name: { type: 'string', description: 'create_group 时的群聊名称。' },
         autoReply: { type: 'boolean', description: 'create_group 时是否让其他成员的人类消息自动唤醒本对话代理，默认 true。' },
+        createNew: { type: 'boolean', description: 'create_group 时是否为每台涉及的设备新建一个侧边栏群聊对话；默认 false（直接绑定所选对话）。' },
+        workContext: { type: 'string', description: 'createNew=true 时写入新群聊对话的工作上下文，可包含目标、约束和需要对接的工程信息。' },
         members: {
           type: 'array',
           description: 'create_group / add_members 时要加入实时群聊的对话。',

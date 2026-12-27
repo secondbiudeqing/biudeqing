@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Tailnet live group chat",
-    "description": "Connects DSH conversations on several devices to one live shared room over Tailscale while every conversation stays in its own device's workspace and tool environment. A shared room dock appears under each joined conversation; messages sync live, human messages from other members can wake the local agent, and agent replies are synced back automatically. Adds a Tailnet group chat settings page and the tailnet_group tool. Install on every device with the same cluster token.",
+    "description": "Connects DSH conversations on several devices to one live shared room over Tailscale while every conversation stays in its own device's workspace and tool environment. New rooms can create one sidebar group conversation per device, seed each with work context and imported history from the selected conversations, show remote messages and replies directly in the group conversation without duplicating your own messages, and archive those sidebar conversations when the room is deleted. Existing conversations can also be bound directly with other-side history imported as background context.",
     "detail": "docs/DETAIL.md"
   }
 }
