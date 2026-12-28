@@ -207,7 +207,31 @@ window.__ModuleLoader__.load({
       "pull.workContextPlaceholder": "输入群聊目标、约束、工程信息、需要对接的内容等，会写入两端新建的群聊对话。",
       "pull.workContextHint": "只在勾选“新建群聊对话”时使用。",
       "pull.historyHint": "创建时会自动读取所选对话最近的历史，作为工程背景带入新对话；不新建对话时，会把其他成员的历史写入各自对话作为背景。",
+      "pull.fileTargetDir": "文件同步目标目录（可选）",
+      "pull.fileTargetDirPlaceholder": "留空则各端保存到 群聊工作区/tailnet-group-files",
       "group.groupSession": "群聊对话",
+      "file.tooLarge": "单个文件上限 {size}",
+      "file.readFailed": "读取本地文件失败",
+      "file.attach": "添加文件",
+      "file.selected": "已选 {n} 个文件",
+      "file.remove": "移除",
+      "file.publicHint": "公共输入框发送的文件会同步到所有成员设备。",
+      "file.transferTitle": "文件传输",
+      "file.transferHint": "把本机文件发送到指定成员或全部成员；目标目录可逐次修改，留空使用群默认目录。",
+      "file.target": "接收成员",
+      "file.targetAll": "全部成员",
+      "file.targetDir": "目标目录（可修改）",
+      "file.targetDirPlaceholder": "例如 D:\\共享\\群文件 或相对当前工作区的目录；留空使用群默认",
+      "file.pick": "选择文件",
+      "file.send": "发送文件",
+      "file.sending": "正在发送…",
+      "file.sent": "已发送：{detail}",
+      "file.groupDirTitle": "默认文件同步目录",
+      "file.groupDirPlaceholder": "留空则保存到各端群聊工作区的 tailnet-group-files",
+      "file.groupDirHint": "其他端产出的文件会按 发送端/相对路径 保存到目标目录下；公共输入框文件和手动传输直接保存到目标目录；相对路径按接收端工作区解析。",
+      "file.targetDirField": "目标目录",
+      "file.noFiles": "还没有选择文件",
+      "file.publicSent": "文件已同步到 {n} 个端",
       "localNodeName": "本机",
     }
 
@@ -408,7 +432,31 @@ window.__ModuleLoader__.load({
       "pull.workContextPlaceholder": "Enter room goals, constraints, project details, or integration context; it is written into the new group conversations on each device.",
       "pull.workContextHint": "Used only when “create new group conversations” is checked.",
       "pull.historyHint": "Recent history from the selected conversations is imported automatically as engineering background into the new conversations; without new conversations it is written into each member conversation as background context.",
+      "pull.fileTargetDir": "File sync target directory (optional)",
+      "pull.fileTargetDirPlaceholder": "Leave empty to use <workspace>/tailnet-group-files on each end",
       "group.groupSession": "Group conversation",
+      "file.tooLarge": "Single file limit is {size}",
+      "file.readFailed": "Failed to read the local file",
+      "file.attach": "Add files",
+      "file.selected": "{n} file(s) selected",
+      "file.remove": "Remove",
+      "file.publicHint": "Files sent from the public composer sync to every member device.",
+      "file.transferTitle": "File transfer",
+      "file.transferHint": "Send a local file to one member or all members. The target directory can be edited per transfer; leave empty to use the group default.",
+      "file.target": "Recipient",
+      "file.targetAll": "All members",
+      "file.targetDir": "Target directory (editable)",
+      "file.targetDirPlaceholder": "e.g. D:\\Shared\\room-files or a path relative to the workspace; empty uses the group default",
+      "file.pick": "Choose file",
+      "file.send": "Send file",
+      "file.sending": "Sending…",
+      "file.sent": "Sent: {detail}",
+      "file.groupDirTitle": "Default file sync directory",
+      "file.groupDirPlaceholder": "Leave empty to save under <workspace>/tailnet-group-files on each end",
+      "file.groupDirHint": "Remote outputs are saved under <sender>/<relative path> inside this directory; public and manual files are saved directly here; relative paths resolve against the receiving workspace.",
+      "file.targetDirField": "Target directory",
+      "file.noFiles": "No file selected yet",
+      "file.publicSent": "File synced to {n} end(s)",
       "localNodeName": "Local",
     }
 
@@ -461,6 +509,22 @@ window.__ModuleLoader__.load({
         throw new Error(String(data?.error || `HTTP ${response.status}`))
       }
       return data
+    }
+
+    const MAX_UI_FILE_BYTES = 25 * 1024 * 1024
+
+    function fileToBase64(file) {
+      return new Promise((resolve, reject) => {
+        if (!file) { resolve(""); return }
+        if (file.size > MAX_UI_FILE_BYTES) { reject(new Error(activeTr("file.tooLarge", { size: "25 MB" }))); return }
+        const reader = new FileReader()
+        reader.onload = () => {
+          const text = String(reader.result || "")
+          resolve(text.includes(",") ? text.slice(text.indexOf(",") + 1) : text)
+        }
+        reader.onerror = () => reject(new Error(activeTr("file.readFailed")))
+        reader.readAsDataURL(file)
+      })
     }
 
     function randomToken() {
@@ -791,6 +855,7 @@ window.__ModuleLoader__.load({
       const [autoReply, setAutoReply] = useState(true)
       const [createNew, setCreateNew] = useState(true)
       const [workContext, setWorkContext] = useState("")
+      const [fileTargetDir, setFileTargetDir] = useState("")
       const [busy, setBusy] = useState("")
       const [notice, setNotice] = useState(null)
 
@@ -812,6 +877,7 @@ window.__ModuleLoader__.load({
         setAutoReply(true)
         setCreateNew(true)
         setWorkContext("")
+        setFileTargetDir("")
       }, [addTarget ? addTarget.id : "new"])
 
       const current = cache[nodeKey] || { items: [], loading: true, error: "" }
@@ -841,7 +907,7 @@ window.__ModuleLoader__.load({
           if (addTarget) {
             data = await apiRequest("/groups/" + encodeURIComponent(addTarget.id) + "/members", { method: "POST", body: { members }, timeoutMs: 240000 })
           } else {
-            data = await apiRequest("/groups", { method: "POST", body: { name: groupName.trim(), members, autoReply, createNew, workContext: createNew ? workContext : "" }, timeoutMs: 300000 })
+            data = await apiRequest("/groups", { method: "POST", body: { name: groupName.trim(), members, autoReply, createNew, workContext: createNew ? workContext : "", fileTargetDir: fileTargetDir.trim() }, timeoutMs: 300000 })
           }
           setSelected({})
           await onRefresh()
@@ -932,7 +998,15 @@ window.__ModuleLoader__.load({
                       }),
                       h("span", { style: S.hint }, tr("pull.workContextHint")))
                   : null,
-                h("span", { style: S.hint }, tr("pull.historyHint"))),
+                h("span", { style: S.hint }, tr("pull.historyHint")),
+                h("div", { style: S.col },
+                  h("span", { style: S.label }, tr("pull.fileTargetDir")),
+                  h("input", {
+                    style: S.input, value: fileTargetDir, maxLength: 1000,
+                    placeholder: tr("pull.fileTargetDirPlaceholder"),
+                    "aria-label": tr("pull.fileTargetDir"),
+                    onChange: (e) => setFileTargetDir(e.target.value),
+                  }))),
           h(Notice, { notice }),
           h("div", { style: S.wrap },
             h("span", { style: S.hint }, addTarget ? "" : tr("live.pullContext")),
@@ -964,8 +1038,14 @@ window.__ModuleLoader__.load({
       const [detail, setDetail] = useState(null)
       const [detailError, setDetailError] = useState("")
       const [sendText, setSendText] = useState("")
+      const [composerFiles, setComposerFiles] = useState([])
+      const [manualTarget, setManualTarget] = useState("all")
+      const [manualDir, setManualDir] = useState("")
+      const [manualFile, setManualFile] = useState(null)
+      const [manualBusy, setManualBusy] = useState(false)
       const [busy, setBusy] = useState("")
       const [notice, setNotice] = useState(null)
+      const fileDirRef = useRef(null)
       const [editingName, setEditingName] = useState(false)
       const [nameDraft, setNameDraft] = useState("")
       const [confirmDelete, setConfirmDelete] = useState(false)
@@ -992,6 +1072,11 @@ window.__ModuleLoader__.load({
         setDetailError("")
         setNotice(null)
         setSendText("")
+        setComposerFiles([])
+        setManualTarget("all")
+        setManualDir("")
+        setManualFile(null)
+        setManualBusy(false)
         setBusy("")
         setEditingName(false)
         setConfirmDelete(false)
@@ -1075,21 +1160,55 @@ window.__ModuleLoader__.load({
       const send = async () => {
         const target = group
         const text = sendText.trim()
-        if (!target || !text || busy) return
+        const files = composerFiles.slice()
+        if (!target || (!text && !files.length) || busy) return
         const targetId = target.id
-        setSendText(""); setBusy("send"); setNotice(null)
+        setBusy("send"); setNotice(null)
         try {
-          await apiRequest("/groups/" + encodeURIComponent(targetId) + "/composer", { method: "POST", body: { text }, timeoutMs: 20000 })
+          let synced = 0
+          for (const file of files) {
+            const dataBase64 = await fileToBase64(file)
+            const data = await apiRequest("/files/public", { method: "POST", body: { groupId: targetId, fileName: file.name, dataBase64 }, timeoutMs: 180000 })
+            synced += (data.result?.results || []).filter((r) => r.ok).length
+          }
+          const messageText = text || (files.length ? "【文件】" + files.map((f) => f.name).join("、") : "")
+          await apiRequest("/groups/" + encodeURIComponent(targetId) + "/composer", { method: "POST", body: { text: messageText }, timeoutMs: 20000 })
+          setSendText("")
+          setComposerFiles([])
+          if (files.length) setNotice({ tone: "success", text: tr("file.publicSent", { n: synced }) })
           if (selectedRef.current === targetId) {
             await loadDetail(targetId)
             await onRefresh()
           }
         } catch (error) {
           if (selectedRef.current === targetId) {
-            setSendText((current) => current ? current : text)
             setNotice({ tone: "error", text: tr("pull.loadFailed") + "：" + String(error.message || error) })
           }
         } finally { setBusy("") }
+      }
+
+      const sendManualFile = async () => {
+        if (!group || !manualFile || manualBusy) return
+        setManualBusy(true); setNotice(null)
+        try {
+          const dataBase64 = await fileToBase64(manualFile)
+          const data = await apiRequest("/files/send", {
+            method: "POST", timeoutMs: 180000,
+            body: { groupId: group.id, targetMemberId: manualTarget, targetDir: manualDir.trim(), fileName: manualFile.name, dataBase64 },
+          })
+          const results = data.result?.results || []
+          const detail = results.map((r) => `${r.memberName || r.memberId}@${r.nodeName || ""}：${r.ok ? (r.path || "已接收") : (r.error || "失败")}`).join("；")
+          setNotice({ tone: results.some((r) => r.ok) ? "success" : "error", text: tr("file.sent", { detail: detail || "完成" }) })
+          setManualFile(null)
+          await loadDetail(group.id)
+        } catch (error) {
+          setNotice({ tone: "error", text: String(error.message || error) })
+        } finally { setManualBusy(false) }
+      }
+
+      const saveFileTargetDir = async () => {
+        const value = String(fileDirRef.current?.value || "").trim()
+        await patchGroup({ fileTargetDir: value }, tr("common.saved"))
       }
 
       const left = h("div", { style: { flex: "0 1 238px", minWidth: "200px", display: "flex", flexDirection: "column", gap: "8px", minWidth: 0 } },
@@ -1149,6 +1268,18 @@ window.__ModuleLoader__.load({
                 h("span", { style: S.h3 }, tr("live.autoReply"))),
               h("span", { style: S.hint }, tr("live.autoReplyHint"))),
             h("div", { style: S.wrap },
+              h("span", { style: S.label }, tr("file.groupDirTitle")),
+              h("input", {
+                ref: fileDirRef,
+                key: group.id + ":" + (group.fileTargetDir || ""),
+                defaultValue: group.fileTargetDir || "",
+                style: Object.assign({}, S.input, { flex: "1 1 260px", maxWidth: "520px" }),
+                placeholder: tr("file.groupDirPlaceholder"),
+                "aria-label": tr("file.groupDirTitle"),
+              }),
+              h(Btn, { small: true, disabled: !!busy, onClick: saveFileTargetDir }, busy === "patch" ? tr("common.saving") : tr("common.save"))),
+            h("span", { style: S.hint }, tr("file.groupDirHint")),
+            h("div", { style: S.wrap },
               h("span", { style: S.label }, tr("live.members")),
               members.length === 0
                 ? h("span", { style: S.hint }, tr("group.noMembers"))
@@ -1168,6 +1299,26 @@ window.__ModuleLoader__.load({
           h(Notice, { notice }),
 
           h("div", { style: S.card },
+            h("span", { style: S.h3 }, tr("file.transferTitle")),
+            h("span", { style: S.hint }, tr("file.transferHint")),
+            h("div", { style: S.grid2 },
+              h("label", { style: S.field },
+                h("span", { style: S.label }, tr("file.target")),
+                h("select", { style: S.select, value: manualTarget, onChange: (e) => setManualTarget(e.target.value) },
+                  h("option", { value: "all" }, tr("file.targetAll")),
+                  ...members.map((m) => h("option", { key: m.id, value: m.id }, (m.title || tr("pull.noSession")) + " · " + m.nodeName)))),
+              h("label", { style: S.field },
+                h("span", { style: S.label }, tr("file.targetDir")),
+                h("input", { style: S.input, value: manualDir, maxLength: 1000, placeholder: tr("file.targetDirPlaceholder"), onChange: (e) => setManualDir(e.target.value) }))),
+            h("div", { style: S.wrap },
+              h("label", { style: Object.assign({}, S.btn, S.btnSmall, { cursor: "pointer" }) },
+                tr("file.pick"),
+                h("input", { type: "file", style: { display: "none" }, onChange: (e) => { setManualFile((e.target.files || [])[0] || null); e.target.value = "" } })),
+              h("span", { style: S.hint }, manualFile ? manualFile.name : tr("file.noFiles")),
+              h("span", { style: S.spacer }),
+              h(Btn, { small: true, primary: true, disabled: !manualFile || manualBusy, onClick: sendManualFile }, manualBusy ? tr("file.sending") : tr("file.send")))),
+
+          h("div", { style: S.card },
             h("span", { style: S.label }, tr("live.composerLabel")),
             h("textarea", {
               style: S.textarea, value: sendText, placeholder: tr("live.composerPlaceholder"),
@@ -1177,9 +1328,15 @@ window.__ModuleLoader__.load({
               rows: 3,
             }),
             h("div", { style: S.wrap },
-              h("span", { style: S.hint }, tr("live.composerHint")),
+              h("label", { style: Object.assign({}, S.btn, S.btnSmall, { cursor: "pointer" }) },
+                composerFiles.length ? tr("file.selected", { n: composerFiles.length }) : tr("file.attach"),
+                h("input", { type: "file", multiple: true, style: { display: "none" }, onChange: (e) => { setComposerFiles(Array.from(e.target.files || [])); e.target.value = "" } })),
+              composerFiles.length
+                ? h("span", { style: S.hint }, composerFiles.map((f) => f.name).join("、"))
+                : h("span", { style: S.hint }, tr("file.publicHint")),
+              composerFiles.length ? h(Btn, { small: true, onClick: () => setComposerFiles([]) }, tr("file.remove")) : null,
               h("span", { style: S.spacer }),
-              h(Btn, { primary: true, disabled: !!busy || !sendText.trim(), onClick: send }, busy === "send" ? tr("live.composerSending") : tr("live.composerSend")))))
+              h(Btn, { primary: true, disabled: !!busy || (!sendText.trim() && composerFiles.length === 0), onClick: send }, busy === "send" ? tr("live.composerSending") : tr("live.composerSend")))))
       }
 
       return h("div", { style: { display: "flex", gap: "14px", alignItems: "flex-start", flexWrap: "wrap", minWidth: 0 } }, left, right)
@@ -1193,6 +1350,7 @@ window.__ModuleLoader__.load({
       const [expanded, setExpanded] = useState(false)
       const [activeRoomId, setActiveRoomId] = useState("")
       const [text, setText] = useState("")
+      const [files, setFiles] = useState([])
       const [busy, setBusy] = useState(false)
       const [error, setError] = useState("")
       const scrollRef = useRef(null)
@@ -1209,7 +1367,7 @@ window.__ModuleLoader__.load({
       }, [sessionId])
 
       useEffect(() => {
-        setPayload(null); setExpanded(false); setActiveRoomId(""); setText(""); setBusy(false); setError("")
+        setPayload(null); setExpanded(false); setActiveRoomId(""); setText(""); setFiles([]); setBusy(false); setError("")
         if (!sessionId) return undefined
         let alive = true
         let timer = null
@@ -1241,14 +1399,19 @@ window.__ModuleLoader__.load({
 
       const send = async () => {
         const value = text.trim()
-        if (!value || busy) return
+        const picked = files.slice()
+        if ((!value && !picked.length) || busy) return
         setBusy(true); setError("")
-        setText("")
         try {
-          await apiRequest("/session-room/send", { method: "POST", body: { sessionId, roomId: room.roomId, text: value }, timeoutMs: 20000 })
+          for (const file of picked) {
+            const dataBase64 = await fileToBase64(file)
+            await apiRequest("/files/public", { method: "POST", body: { groupId: room.roomId, fileName: file.name, dataBase64 }, timeoutMs: 180000 })
+          }
+          const messageText = value || "【文件】" + picked.map((f) => f.name).join("、")
+          await apiRequest("/session-room/send", { method: "POST", body: { sessionId, roomId: room.roomId, text: messageText }, timeoutMs: 20000 })
+          setText(""); setFiles([])
           await load()
         } catch (err) {
-          setText((current) => current ? current : value)
           setError(String(err.message || err))
         } finally { setBusy(false) }
       }
@@ -1275,7 +1438,11 @@ window.__ModuleLoader__.load({
                   : messages.map((m) => renderRoomMessage(m, tr, true))),
               h("div", { style: S.row },
                 h("input", { style: S.input, value: text, placeholder: tr("live.dockComposer"), "aria-label": tr("live.dockComposer"), onChange: (e) => setText(e.target.value), onKeyDown: (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send() } } }),
-                h(Btn, { small: true, primary: true, disabled: busy || !text.trim(), onClick: send }, busy ? tr("live.dockSending") : tr("live.dockSend"))),
+                h("label", { style: Object.assign({}, S.btn, S.btnSmall, { cursor: "pointer" }), title: tr("file.attach") },
+                  files.length ? String(files.length) : "＋",
+                  h("input", { type: "file", multiple: true, style: { display: "none" }, onChange: (e) => { setFiles(Array.from(e.target.files || [])); e.target.value = "" } })),
+                h(Btn, { small: true, primary: true, disabled: busy || (!text.trim() && files.length === 0), onClick: send }, busy ? tr("live.dockSending") : tr("live.dockSend"))),
+              files.length ? h("span", { style: S.hint }, files.map((f) => f.name).join("、")) : null,
               h("span", { style: S.hint }, tr("live.pullContext"))),
         error ? h("span", { style: S.bannerErr() }, error) : null)
     }

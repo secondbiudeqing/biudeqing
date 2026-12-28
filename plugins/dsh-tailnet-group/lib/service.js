@@ -9,8 +9,10 @@
  * the local agent; assistant messages are context only).
  */
 import crypto from 'node:crypto'
+import fs from 'node:fs/promises'
 import http from 'node:http'
 import os from 'node:os'
+import path from 'node:path'
 import {
   MAX_CACHE_MESSAGES,
   MAX_GROUP_MEMBERS,
@@ -28,15 +30,20 @@ import {
 import { extractText, truncateText } from './prompt.js'
 import { discoverTailscale, localTailscaleIps } from './tailnet.js'
 
-export const PROTOCOL_VERSION = 3
+export const PROTOCOL_VERSION = 4
 export const SERVICE_TAG = 'dsh-tailnet-group'
 const MAX_BODY_BYTES = 1024 * 1024
 const RELAY_PREFIX = 'tn-room-'
 const SEED_PREFIX = 'tn-seed-'
-const MIN_PEER_VERSION = '2.1.0'
+const MIN_PEER_VERSION = '2.2.0'
 const MAX_HISTORY_MESSAGES = 8
 const MAX_HISTORY_CHARS = 9000
 const MAX_WORK_CONTEXT_CHARS = 8000
+const MAX_FILE_BYTES = 25 * 1024 * 1024
+const MAX_FILE_BODY_BYTES = 40 * 1024 * 1024
+const MAX_AUTO_FILES_PER_EVENT = 20
+const DEFAULT_FILE_DIR_NAME = 'tailnet-group-files'
+const SYNCED_FILE_SKIP = ['node_modules', '.git', '.venv', '__pycache__', DEFAULT_FILE_DIR_NAME]
 
 export class ServiceError extends Error {
   constructor(status, code, message) {
@@ -151,10 +158,12 @@ export class TailnetGroupService {
     this.sessions = options.sessions ?? null
     this.workspaceRegistry = options.workspaceRegistry ?? null
     this.workspaceController = options.workspaceController ?? null
+    this.workspaceChanges = options.workspaceChanges ?? null
+    this.attachments = options.attachments ?? null
     this.sessionQuery = options.sessionQuery ?? null
     this.dataFile = options.dataFile
     if (!this.dataFile) throw new Error('TailnetGroupService requires dataFile')
-    this.version = options.version || '2.1.0'
+    this.version = options.version || '2.2.0'
     this.fetchImpl = options.fetchImpl || globalThis.fetch
     this.discoverImpl = options.discoverImpl || discoverTailscale
     this.logger = options.logger || console
@@ -168,6 +177,10 @@ export class TailnetGroupService {
     this.polling = new Set()
     this.outboxChains = new Map()
     this.outboxRunning = new Set()
+    this.toolCalls = new Map()
+    this.syncedFiles = new Map()
+    this.receivedFiles = new Map()
+    this.pendingFileSync = new Set()
     this.ready = Promise.resolve()
   }
 
@@ -340,7 +353,7 @@ export class TailnetGroupService {
     const last = group.messages[group.messages.length - 1]
     return {
       id: group.id, name: group.name, createdAt: group.createdAt, updatedAt: group.updatedAt,
-      autoReply: group.autoReply !== false, seq: group.seq, memberCount: group.members.length,
+      autoReply: group.autoReply !== false, fileTargetDir: group.fileTargetDir || '', seq: group.seq, memberCount: group.members.length,
       members: group.members.map((m) => ({
         id: m.id, title: m.title, nodeName: m.nodeName, nodeKey: m.nodeKey, sessionId: m.sessionId, cwd: m.cwd,
         createdForGroup: m.createdForGroup === true,
@@ -925,6 +938,249 @@ export class TailnetGroupService {
     ].filter(Boolean).join('\n\n')
   }
 
+  // ── File sync helpers ────────────────────────────────────────────
+
+  #dshHome() {
+    return path.dirname(this.dataFile || path.join(os.homedir(), '.dsh', 'state.json'))
+  }
+
+  async #sessionCwd(sessionId) {
+    try {
+      const agent = this.agents && typeof this.agents.get === 'function' ? this.agents.get(sessionId) : undefined
+      const cwd = agent?.session?.header?.cwd
+      if (cwd) return String(cwd)
+    } catch { /* ignore */ }
+    try {
+      const workspaces = this.workspaceRegistry && typeof this.workspaceRegistry.list === 'function' ? this.workspaceRegistry.list() : []
+      const workspace = workspaces.find((w) => Array.isArray(w.sessionIds) && w.sessionIds.includes(sessionId))
+      if (workspace?.path) return String(workspace.path)
+    } catch { /* ignore */ }
+    return ''
+  }
+
+  #sanitizeSegment(value, fallback = 'remote') {
+    const cleaned = String(value ?? '')
+      .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
+      .trim()
+      .replace(/[. ]+$/g, '')
+    return (cleaned || fallback).slice(0, 120)
+  }
+
+  #sanitizeFileName(value) {
+    const base = path.basename(String(value || 'file.bin').replace(/\\/g, '/'))
+    const cleaned = base.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').trim().replace(/[. ]+$/g, '')
+    if (!cleaned || cleaned === '.' || cleaned === '..') return 'file.bin'
+    return cleaned.slice(0, 200)
+  }
+
+  #sanitizeRelativePath(value) {
+    const parts = String(value || '').replace(/\\/g, '/').split('/').filter(Boolean)
+    const safe = []
+    for (const part of parts) {
+      if (part === '.' || part === '..') continue
+      safe.push(this.#sanitizeSegment(part, 'file'))
+    }
+    return safe.join('/')
+  }
+
+  #formatBytes(bytes) {
+    const n = Number(bytes) || 0
+    if (n < 1024) return `${n} B`
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`
+    return `${(n / 1024 / 1024).toFixed(1)} MB`
+  }
+
+  async #resolveFileBaseDir(sessionId, targetDir) {
+    const cwd = await this.#sessionCwd(sessionId)
+    const fallbackRoot = cwd || this.#dshHome()
+    const raw = String(targetDir || '').trim()
+    if (raw) return path.isAbsolute(raw) ? path.normalize(raw) : path.resolve(fallbackRoot, raw)
+    return path.join(fallbackRoot, DEFAULT_FILE_DIR_NAME)
+  }
+
+  async #saveIncomingFile(payload) {
+    const sessionId = String(payload.sessionId || '')
+    const fileName = this.#sanitizeFileName(payload.fileName || path.posix.basename(String(payload.relativePath || '').replace(/\\/g, '/')))
+    if (!sessionId) throw new ServiceError(400, 'bad-file-target', '缺少目标对话 ID')
+    const data = Buffer.from(String(payload.dataBase64 || ''), 'base64')
+    if (!data.length) throw new ServiceError(400, 'empty-file', '文件内容为空')
+    if (data.length > MAX_FILE_BYTES) throw new ServiceError(413, 'file-too-large', `单个文件最大支持 ${this.#formatBytes(MAX_FILE_BYTES)}`)
+    const kind = String(payload.kind || 'manual')
+    const base = await this.#resolveFileBaseDir(sessionId, payload.targetDir)
+    let destDir = base
+    if (kind === 'produced' || kind === 'attachment') {
+      const senderFolder = this.#sanitizeSegment(payload.senderFolder || payload.senderNodeName || payload.senderName || 'remote', 'remote')
+      const rel = this.#sanitizeRelativePath(payload.relativePath || '')
+      const relDir = rel ? path.posix.dirname(rel) : ''
+      destDir = path.join(base, senderFolder, relDir === '.' ? '' : relDir)
+    }
+    const destPath = path.join(destDir, fileName)
+    await fs.mkdir(destDir, { recursive: true })
+    const temp = path.join(destDir, `.${fileName}.${crypto.randomBytes(4).toString('hex')}.tmp`)
+    await fs.writeFile(temp, data)
+    try {
+      await fs.rename(temp, destPath)
+    } catch (error) {
+      try { await fs.rm(destPath, { force: true }); await fs.rename(temp, destPath) } catch (second) {
+        try { await fs.rm(temp, { force: true }) } catch { /* ignore */ }
+        throw second || error
+      }
+    }
+    try {
+      const written = await fs.stat(destPath)
+      this.receivedFiles.set(destPath.toLowerCase(), `${written.size}:${written.mtimeMs}`)
+      if (this.receivedFiles.size > 2000) {
+        const first = this.receivedFiles.keys().next().value
+        this.receivedFiles.delete(first)
+      }
+    } catch { /* ignore */ }
+    const senderLabel = String(payload.senderLabel || payload.senderName || '另一端的成员')
+    const roomName = String(payload.roomName || payload.groupName || '跨端群聊')
+    const verb = kind === 'produced' ? '产出的文件' : '发送的文件'
+    let warning = ''
+    try {
+      await this.#appendVisibleText(sessionId,
+        `【跨端文件同步 · ${roomName}】\n${senderLabel} ${verb}「${fileName}」已同步到本端。\n本地路径：${destPath}\n大小：${this.#formatBytes(data.length)}${payload.relativePath ? `\n来源路径：${payload.relativePath}` : ''}\n文件已落在当前设备，可以直接用文件工具读取。`)
+    } catch (error) {
+      warning = `文件已保存到 ${destPath}，但写入对话上下文失败：${errorMessage(error)}`
+    }
+    return { ok: true, path: destPath, bytes: data.length, fileName, memberId: String(payload.memberId || ''), warning }
+  }
+
+  async #deliverFileToMember(group, member, payload) {
+    if (member.nodeKey === 'local') {
+      return this.#saveIncomingFile({
+        ...payload, sessionId: member.sessionId, memberId: member.id,
+        roomId: group.id, roomName: group.name,
+      })
+    }
+    const peer = this.#peer(member.nodeKey)
+    const data = await this.#peerFetch(peer, '/v1/files/receive', {
+      method: 'POST', timeoutMs: 120000,
+      body: {
+        ...payload, roomId: group.id, roomName: group.name,
+        sessionId: member.sessionId, memberId: member.id,
+      },
+    })
+    return { ...(data.result || {}), memberId: member.id, memberName: member.title, nodeName: member.nodeName }
+  }
+
+  async #handleRoomFile(group, input) {
+    const body = input && typeof input === 'object' ? input : {}
+    const data = Buffer.from(String(body.dataBase64 || ''), 'base64')
+    if (!data.length) throw new ServiceError(400, 'empty-file', '文件内容为空')
+    if (data.length > MAX_FILE_BYTES) throw new ServiceError(413, 'file-too-large', `单个文件最大支持 ${this.#formatBytes(MAX_FILE_BYTES)}`)
+    const fromMemberId = String(body.fromMemberId || '')
+    const fromMember = fromMemberId ? group.members.find((m) => m.id === fromMemberId) : null
+    if (fromMemberId && !fromMember) throw new ServiceError(404, 'member-not-found', '发送方成员不在该群聊中')
+    const spec = String(body.targetMemberId || 'others')
+    let targets
+    if (spec === 'all') targets = group.members.slice()
+    else if (spec === 'others' || !spec) targets = group.members.filter((m) => m.id !== fromMemberId)
+    else {
+      const target = group.members.find((m) => m.id === spec)
+      if (!target) throw new ServiceError(404, 'member-not-found', '文件接收成员不在该群聊中')
+      targets = [target]
+    }
+    if (!targets.length) throw new ServiceError(400, 'no-file-target', '没有可用的文件接收成员')
+    const kind = ['produced', 'attachment', 'public', 'manual'].includes(body.kind) ? body.kind : 'manual'
+    const fileName = this.#sanitizeFileName(body.fileName)
+    const relativePath = String(body.relativePath || '')
+    const targetDir = body.targetDir !== undefined && body.targetDir !== null && String(body.targetDir).trim() !== ''
+      ? String(body.targetDir).trim()
+      : (group.fileTargetDir || '')
+    const senderLabel = fromMember ? `${fromMember.title} @ ${fromMember.nodeName}` : '群聊公共输入框（人类）'
+    const senderFolder = fromMember ? (fromMember.nodeName || fromMember.title) : 'public'
+    const payload = {
+      fileName, dataBase64: String(body.dataBase64 || ''), targetDir, relativePath, kind,
+      senderLabel, senderFolder, senderNodeName: fromMember?.nodeName || '', senderTitle: fromMember?.title || '',
+      roomName: group.name,
+    }
+    const results = []
+    for (const target of targets) {
+      try {
+        const saved = await this.#deliverFileToMember(group, target, payload)
+        results.push({ ...saved, memberId: target.id, memberName: target.title, nodeName: target.nodeName, ok: saved.ok !== false })
+      } catch (error) {
+        results.push({ memberId: target.id, memberName: target.title, nodeName: target.nodeName, ok: false, error: errorMessage(error) })
+      }
+    }
+    this.logger?.info?.(`[dsh-tailnet-group] 文件「${fileName}」已投递：${results.map((r) => `${r.nodeName}:${r.ok ? 'ok' : 'fail'}`).join(', ')}`)
+    return { ok: results.some((r) => r.ok), fileName, results }
+  }
+
+  async #sendFileForBinding(binding, input) {
+    const body = input && typeof input === 'object' ? input : {}
+    const requestBody = {
+      fromMemberId: body.fromMemberId !== undefined ? body.fromMemberId : (binding.memberId || ''),
+      targetMemberId: body.targetMemberId || 'others',
+      fileName: body.fileName,
+      dataBase64: body.dataBase64,
+      kind: body.kind || 'produced',
+      relativePath: body.relativePath || '',
+      targetDir: body.targetDir || '',
+    }
+    if (binding.local) {
+      const group = this.#group(binding.roomId)
+      if (!group) throw new ServiceError(404, 'group-not-found', '群聊不存在')
+      return this.#handleRoomFile(group, requestBody)
+    }
+    const data = await this.#coordinatorFetch(binding, `/v1/rooms/${encodeURIComponent(binding.roomId)}/files`, {
+      method: 'POST', timeoutMs: 180000, body: requestBody,
+    })
+    return data.result
+  }
+
+  #extractAttachments(content) {
+    const blocks = Array.isArray(content) ? content : []
+    const attachments = []
+    for (const block of blocks) {
+      if (!block || typeof block !== 'object') continue
+      if (block.type === 'file' && block.attachment) {
+        attachments.push({ type: 'file', ref: block.attachment, name: block.attachment.name || `file-${block.attachment.attachmentId || crypto.randomUUID()}` })
+      } else if (block.type === 'image' && block.attachment) {
+        const mediaType = block.attachment.mediaType || 'image/png'
+        const ext = mediaType.split('/')[1] || 'png'
+        attachments.push({ type: 'image', ref: block.attachment, name: block.attachment.name || `image-${block.attachment.attachmentId || crypto.randomUUID()}.${ext}` })
+      }
+    }
+    return attachments
+  }
+
+  async #readAttachmentBytes(attachment) {
+    const ref = attachment?.ref
+    if (!ref) throw new Error('附件引用缺失')
+    if (attachment.type === 'file') {
+      if (this.attachments && typeof this.attachments.readFileStream === 'function') {
+        const chunks = []
+        let total = 0
+        for await (const chunk of this.attachments.readFileStream(ref, AbortSignal.timeout(30000))) {
+          const buf = Buffer.from(chunk)
+          total += buf.length
+          if (total > MAX_FILE_BYTES) throw new Error(`文件超过 ${this.#formatBytes(MAX_FILE_BYTES)}，未同步`)
+          chunks.push(buf)
+        }
+        return Buffer.concat(chunks)
+      }
+      if (this.attachments && typeof this.attachments.fileHostPath === 'function') {
+        const hostPath = this.attachments.fileHostPath(ref)
+        if (hostPath) return await fs.readFile(hostPath)
+      }
+    } else if (attachment.type === 'image') {
+      if (this.attachments && typeof this.attachments.imageHostPath === 'function') {
+        const hostPath = this.attachments.imageHostPath(ref)
+        if (hostPath) return await fs.readFile(hostPath)
+      }
+      if (this.attachments && typeof this.attachments.readImage === 'function') {
+        const stored = await this.attachments.readImage(ref, AbortSignal.timeout(30000))
+        if (stored?.data) return Buffer.from(stored.data)
+        if (stored?.bytes) return Buffer.from(stored.bytes)
+        if (stored?.path) return await fs.readFile(stored.path)
+      }
+    }
+    throw new Error('当前 DSH 版本没有提供可读取的附件宿主路径')
+  }
+
   // ── Group management ──────────────────────────────────────────────
 
   async #archiveRemoteSession(nodeKey, sessionId) {
@@ -998,7 +1254,8 @@ export class TailnetGroupService {
     const now = nowIso()
     const group = {
       id: newId('group'), name, createdAt: now, updatedAt: now,
-      autoReply: body.autoReply !== false, seq: 0, members, messages: [],
+      autoReply: body.autoReply !== false, fileTargetDir: String(body.fileTargetDir || '').trim().slice(0, 1000),
+      seq: 0, members, messages: [],
     }
     this.state.groups.push(group)
     for (const member of members) if (member.nodeKey === 'local') this.#addLocalBinding(group, member)
@@ -1131,6 +1388,7 @@ export class TailnetGroupService {
       group.name = name
     }
     if (body.autoReply !== undefined) group.autoReply = body.autoReply !== false
+    if (body.fileTargetDir !== undefined) group.fileTargetDir = String(body.fileTargetDir || '').trim().slice(0, 1000)
     group.updatedAt = nowIso()
     for (const binding of this.state.bindings) {
       if (binding.local && binding.roomId === group.id) {
@@ -1397,10 +1655,15 @@ export class TailnetGroupService {
         const rpcId = String(data.source?.rpcId || '')
         if (isInternalRequestId(rpcId)) return
         const text = extractText(data.content)
-        if (!text) return
-        for (const binding of bindings) {
-          this.#enqueueOutbound(binding, 'user', text, `${sessionId}:${event.seq}:user`)
+        const attachments = this.#extractAttachments(data.content)
+        if (!text && !attachments.length) return
+        const clientMessageId = `${sessionId}:${event.seq}:user`
+        if (!attachments.length) {
+          for (const binding of bindings) this.#enqueueOutbound(binding, 'user', text, clientMessageId)
+          return
         }
+        void this.#mirrorHumanAttachments(sessionId, bindings, event, text, attachments, clientMessageId)
+          .catch((error) => this.logger?.warn?.('[dsh-tailnet-group] 同步对话附件失败：' + errorMessage(error)))
         return
       }
       if (event.type === 'assistant/message') {
@@ -1413,9 +1676,175 @@ export class TailnetGroupService {
         for (const binding of bindings) {
           this.#enqueueOutbound(binding, 'assistant', text, `${sessionId}:${event.seq}:assistant`)
         }
+        return
+      }
+      if (event.type === 'tool/call') {
+        this.#onToolCallForFileSync(sessionId, event)
+        return
+      }
+      if (event.type === 'tool/result') {
+        this.#onToolResultForFileSync(sessionId, event)
+        return
+      }
+      if (event.type === 'workspace/changes') {
+        void this.#onWorkspaceChangesForFileSync(sessionId, event.seq).catch((error) => {
+          this.logger?.warn?.('[dsh-tailnet-group] 处理产出文件同步失败：' + errorMessage(error))
+        })
       }
     } catch (error) {
       this.logger?.warn?.('[dsh-tailnet-group] 捕获本对话消息失败：' + errorMessage(error))
+    }
+  }
+
+  async #mirrorHumanAttachments(sessionId, bindings, event, text, attachments, clientMessageId) {
+    const loaded = []
+    for (const attachment of attachments) {
+      try {
+        const data = await this.#readAttachmentBytes(attachment)
+        loaded.push({ ...attachment, data })
+      } catch (error) {
+        this.logger?.warn?.(`[dsh-tailnet-group] 读取附件「${attachment.name}」失败：` + errorMessage(error))
+      }
+    }
+    for (const binding of bindings) {
+      for (const file of loaded) {
+        try {
+          await this.#sendFileForBinding(binding, {
+            fromMemberId: binding.memberId, targetMemberId: 'others', kind: 'attachment',
+            fileName: this.#sanitizeFileName(file.name), dataBase64: file.data.toString('base64'), relativePath: this.#sanitizeFileName(file.name), targetDir: '',
+          })
+        } catch (error) {
+          this.logger?.warn?.(`[dsh-tailnet-group] 附件「${file.name}」同步失败：` + errorMessage(error))
+        }
+      }
+      const roomText = text || `【文件】${attachments.map((a) => a.name).join('、')}`
+      this.#enqueueOutbound(binding, 'user', roomText, clientMessageId)
+    }
+  }
+
+  #extractWritePaths(toolName, args, rawArgs) {
+    const name = String(toolName || '').toLowerCase()
+    const known = ['write', 'edit', 'apply_patch', 'multi_edit', 'write_file', 'edit_file', 'create_file', 'str_replace_editor', 'replace_file_content']
+    if (!known.includes(name) && !name.includes('write') && !name.includes('edit') && !name.includes('patch')) return []
+    const paths = new Set()
+    const add = (value) => {
+      if (typeof value !== 'string') return
+      const clean = value.trim()
+      if (clean) paths.add(clean)
+    }
+    const collect = (value) => {
+      if (!value) return
+      if (typeof value === 'string') { add(value); return }
+      if (Array.isArray(value)) { for (const item of value) collect(item); return }
+      if (typeof value === 'object') {
+        for (const key of ['file_path', 'filePath', 'path', 'target_file', 'notebook_path', 'filename']) add(value[key])
+        for (const key of ['paths', 'files']) collect(value[key])
+      }
+    }
+    let parsed = args
+    if (typeof parsed === 'string') {
+      try { parsed = JSON.parse(parsed) } catch { parsed = null }
+    }
+    if (parsed && typeof parsed === 'object') collect(parsed)
+    const patchTexts = []
+    if (parsed && typeof parsed === 'object') {
+      for (const key of ['patch', 'input', 'diff']) if (typeof parsed[key] === 'string') patchTexts.push(parsed[key])
+    }
+    if (typeof rawArgs === 'string') {
+      let rawIsJson = false
+      try { JSON.parse(rawArgs); rawIsJson = true } catch { rawIsJson = false }
+      if (!rawIsJson) patchTexts.push(rawArgs)
+    }
+    for (const patch of patchTexts) {
+      for (const line of patch.split(/\r?\n/)) {
+        const m = /^\*\*\* (?:Add File|Update File|Move to):\s*(.+?)\s*$/.exec(line)
+        if (m) add(m[1])
+        const plus = /^\+\+\+ b\/(.+?)\s*$/.exec(line)
+        if (plus) add(plus[1])
+      }
+    }
+    return [...paths]
+  }
+
+  #onToolCallForFileSync(sessionId, event) {
+    const data = event.data || {}
+    const callId = String(data.callId || '')
+    if (!callId) return
+    const now = Date.now()
+    for (const [id, call] of this.toolCalls) if (now - call.at > 300000) this.toolCalls.delete(id)
+    const paths = this.#extractWritePaths(data.name, data.arguments, data.arguments)
+    if (paths.length) this.toolCalls.set(callId, { sessionId, paths, at: now })
+  }
+
+  #onToolResultForFileSync(sessionId, event) {
+    const data = event.data || {}
+    const callId = String(data.callId || data.toolCallId || data.message?.toolCallId || '')
+    if (!callId) return
+    const call = this.toolCalls.get(callId)
+    if (!call) return
+    this.toolCalls.delete(callId)
+    if (data.isError === true || data.error || data.ok === false) return
+    const timer = setTimeout(() => {
+      void this.#syncProducedFiles(sessionId, call.paths, '').catch((error) => {
+        this.logger?.warn?.('[dsh-tailnet-group] 同步产出文件失败：' + errorMessage(error))
+      })
+    }, 180)
+    timer.unref?.()
+  }
+
+  async #onWorkspaceChangesForFileSync(sessionId, seq) {
+    if (!this.workspaceChanges || typeof this.workspaceChanges.summary !== 'function') return
+    const summary = this.workspaceChanges.summary(sessionId, seq)
+    if (!summary || !Array.isArray(summary.files) || !summary.files.length) return
+    await this.#syncProducedFiles(sessionId, summary.files.map((f) => f.path).filter(Boolean), summary.cwd || '')
+  }
+
+  #isSkippedSyncPath(absPath) {
+    const parts = String(absPath || '').split(/[\\/]+/).filter(Boolean)
+    return parts.some((part) => SYNCED_FILE_SKIP.includes(part))
+  }
+
+  async #syncProducedFiles(sessionId, rawPaths, baseCwd = '') {
+    const bindings = this.#localBindingsForSession(sessionId).filter((b) => this.#getBinding(b.roomId, b.sessionId) === b)
+    if (!bindings.length || !Array.isArray(rawPaths)) return
+    const cwd = baseCwd || await this.#sessionCwd(sessionId)
+    const fallbackRoot = cwd || this.#dshHome()
+    let sent = 0
+    for (const rawPath of rawPaths) {
+      if (sent >= MAX_AUTO_FILES_PER_EVENT) break
+      const text = String(rawPath || '').trim()
+      if (!text) continue
+      const absPath = path.isAbsolute(text) ? path.normalize(text) : path.resolve(fallbackRoot, text)
+      if (this.#isSkippedSyncPath(absPath)) continue
+      let stat
+      try { stat = await fs.stat(absPath) } catch { continue }
+      if (!stat.isFile() || stat.size <= 0 || stat.size > MAX_FILE_BYTES) continue
+      const key = `${sessionId}::${absPath.toLowerCase()}`
+      const signature = `${stat.size}:${stat.mtimeMs}`
+      if (this.syncedFiles.get(key) === signature) continue
+      const received = this.receivedFiles.get(absPath.toLowerCase())
+      if (received === signature) continue
+      if (received) this.receivedFiles.delete(absPath.toLowerCase())
+      this.syncedFiles.set(key, signature)
+      let buf
+      try { buf = await fs.readFile(absPath) } catch { this.syncedFiles.delete(key); continue }
+      let relPath = cwd ? path.relative(cwd, absPath) : path.basename(absPath)
+      if (!relPath || relPath.startsWith('..') || path.isAbsolute(relPath)) relPath = path.basename(absPath)
+      relPath = relPath.replace(/\\/g, '/')
+      let anyOk = false
+      for (const binding of bindings) {
+        try {
+          const result = await this.#sendFileForBinding(binding, {
+            fromMemberId: binding.memberId, targetMemberId: 'others', kind: 'produced',
+            fileName: path.basename(absPath), dataBase64: buf.toString('base64'), relativePath: relPath, targetDir: '',
+          })
+          if (result && (result.ok || (Array.isArray(result.results) && result.results.some((r) => r.ok)))) anyOk = true
+        } catch (error) {
+          this.logger?.warn?.(`[dsh-tailnet-group] 产出文件「${path.basename(absPath)}」同步失败：` + errorMessage(error))
+        }
+      }
+      if (anyOk) sent++
+      else this.syncedFiles.delete(key)
     }
   }
 
@@ -1570,6 +1999,57 @@ export class TailnetGroupService {
     return { rooms }
   }
 
+  #findRoomTarget(groupId) {
+    const id = String(groupId || '')
+    const group = this.state.groups.find((g) => g.id === id)
+    if (group) return { group, binding: null }
+    const binding = this.state.bindings.find((b) => b.roomId === id)
+    if (binding) return { group: null, binding }
+    return null
+  }
+
+  async sendPublicFile(input) {
+    await this.ready
+    const body = input && typeof input === 'object' ? input : {}
+    const found = this.#findRoomTarget(body.groupId)
+    if (!found) throw new ServiceError(404, 'group-not-found', '群聊不存在')
+    const data = String(body.dataBase64 || '')
+    const fileName = this.#sanitizeFileName(body.fileName)
+    if (!data) throw new ServiceError(400, 'empty-file', '文件内容为空')
+    if (found.group) {
+      return this.#handleRoomFile(found.group, {
+        fromMemberId: '', targetMemberId: 'all', kind: 'public', fileName,
+        dataBase64: data, targetDir: String(body.targetDir || '').trim(),
+      })
+    }
+    return this.#sendFileForBinding(found.binding, {
+      fromMemberId: '', targetMemberId: 'all', kind: 'public', fileName,
+      dataBase64: data, targetDir: String(body.targetDir || '').trim(),
+    })
+  }
+
+  async sendCustomFile(input) {
+    await this.ready
+    const body = input && typeof input === 'object' ? input : {}
+    const found = this.#findRoomTarget(body.groupId)
+    if (!found) throw new ServiceError(404, 'group-not-found', '群聊不存在')
+    const data = String(body.dataBase64 || '')
+    const fileName = this.#sanitizeFileName(body.fileName)
+    if (!data) throw new ServiceError(400, 'empty-file', '文件内容为空')
+    const targetMemberId = String(body.targetMemberId || 'all')
+    const targetDir = String(body.targetDir || '').trim()
+    if (found.group) {
+      return this.#handleRoomFile(found.group, {
+        fromMemberId: String(body.fromMemberId || ''), targetMemberId, kind: 'manual', fileName,
+        dataBase64: data, targetDir,
+      })
+    }
+    return this.#sendFileForBinding(found.binding, {
+      fromMemberId: body.fromMemberId !== undefined ? String(body.fromMemberId) : found.binding.memberId,
+      targetMemberId, kind: 'manual', fileName, dataBase64: data, targetDir,
+    })
+  }
+
   async sessionRoomSend(sessionId, roomId, text) {
     await this.ready
     const messageText = String(text ?? '').trim()
@@ -1714,6 +2194,22 @@ export class TailnetGroupService {
         await this.#appendVisibleText(sessionId, text)
         return sendJson(res, 200, { ok: true, service: SERVICE_TAG })
       }
+      if (req.method === 'POST' && pathname === '/v1/files/receive') {
+        const body = await readBody(req, MAX_FILE_BODY_BYTES)
+        const roomId = String(body.roomId || '')
+        const sessionId = String(body.sessionId || '')
+        const binding = this.#getBinding(roomId, sessionId)
+        if (!binding) throw new ServiceError(404, 'binding-not-found', '目标对话不在该群聊中，无法接收文件')
+        const result = await this.#saveIncomingFile(body)
+        return sendJson(res, 200, { ok: true, service: SERVICE_TAG, result })
+      }
+      const roomFilesMatch = /^\/v1\/rooms\/([^/]+)\/files$/.exec(pathname)
+      if (req.method === 'POST' && roomFilesMatch) {
+        const body = await readBody(req, MAX_FILE_BODY_BYTES)
+        const group = this.#group(decodeURIComponent(roomFilesMatch[1]))
+        const result = await this.#handleRoomFile(group, body)
+        return sendJson(res, 200, { ok: true, service: SERVICE_TAG, result })
+      }
       let match = /^\/v1\/sessions\/([^/]+)\/history$/.exec(pathname)
       if (req.method === 'GET' && match) {
         const sessionId = decodeURIComponent(match[1])
@@ -1782,7 +2278,8 @@ export class TailnetGroupService {
       else if (sub.startsWith(prefix + '/')) sub = sub.slice(prefix.length)
       else return sendJson(res, 404, { ok: false, error: '接口不存在' })
       const method = req.method || 'GET'
-      const body = method === 'POST' || method === 'PATCH' ? await readBody(req) : {}
+      const fileUpload = method === 'POST' && (sub === '/files/public' || sub === '/files/send')
+      const body = method === 'POST' || method === 'PATCH' ? await readBody(req, fileUpload ? MAX_FILE_BODY_BYTES : undefined) : {}
 
       if (method === 'GET' && sub === '/state') return sendJson(res, 200, { ok: true, state: this.publicState(true) })
       if (method === 'POST' && sub === '/config') return sendJson(res, 200, { ok: true, state: await this.updateConfig(body) })
@@ -1795,6 +2292,8 @@ export class TailnetGroupService {
       match = /^\/peers\/([^/]+)$/.exec(sub)
       if (method === 'DELETE' && match) return sendJson(res, 200, { ok: true, result: await this.removePeer(decodeURIComponent(match[1])) })
 
+      if (method === 'POST' && sub === '/files/public') return sendJson(res, 200, { ok: true, result: await this.sendPublicFile(body) })
+      if (method === 'POST' && sub === '/files/send') return sendJson(res, 200, { ok: true, result: await this.sendCustomFile(body) })
       if (method === 'POST' && sub === '/groups') return sendJson(res, 200, { ok: true, result: await this.createGroup(body) })
       match = /^\/groups\/([^/]+)\/members$/.exec(sub)
       if (method === 'POST' && match) return sendJson(res, 200, { ok: true, result: await this.addMembers(decodeURIComponent(match[1]), body) })
@@ -1889,6 +2388,28 @@ export class TailnetGroupService {
           ok: true,
           summary: '消息已发到群聊公共输入框；所有成员对话会在各自原环境中收到并回复，回复会自动汇总到群聊。',
           data: { message: result.message },
+        }
+      }
+      if (action === 'send_file') {
+        const filePath = String(args?.filePath || '')
+        if (!filePath) return { ok: false, summary: 'send_file 需要提供 filePath' }
+        const stat = await fs.stat(filePath)
+        if (!stat.isFile()) return { ok: false, summary: `不是普通文件：${filePath}` }
+        if (stat.size > MAX_FILE_BYTES) return { ok: false, summary: `文件超过 ${this.#formatBytes(MAX_FILE_BYTES)}，请改用更小的文件` }
+        const dataBase64 = (await fs.readFile(filePath)).toString('base64')
+        const result = await this.sendCustomFile({
+          groupId: String(args?.groupId || args?.roomId || ''),
+          targetMemberId: String(args?.targetMemberId || 'others'),
+          targetDir: String(args?.targetDir || ''),
+          fileName: String(args?.fileName || path.basename(filePath)),
+          dataBase64,
+        })
+        const lines = (result.results || []).map((r) => `${r.memberName || r.memberId}@${r.nodeName || ''}: ${r.ok ? r.path || '已接收' : r.error || '失败'}`)
+        const anyOk = result.ok || (result.results || []).some((r) => r.ok)
+        return {
+          ok: anyOk,
+          summary: `文件「${path.basename(filePath)}」发送${anyOk ? '完成' : '失败'}：\n${lines.join('\n') || '没有目标'}`,
+          data: result,
         }
       }
       return { ok: false, summary: `未知 action：${action}` }

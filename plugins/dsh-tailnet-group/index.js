@@ -14,7 +14,7 @@ export const name = 'tailnet-group'
 export const inject = ['tools', 'webServer', 'sessionController']
 
 const UI_PREFIX = '/api/dsh-tailnet-group'
-const VERSION = '2.1.0'
+const VERSION = '2.2.0'
 
 export function apply(ctx) {
   const service = new TailnetGroupService({
@@ -23,6 +23,8 @@ export function apply(ctx) {
     sessions: typeof ctx.get === 'function' ? ctx.get('sessions') : undefined,
     workspaceRegistry: typeof ctx.get === 'function' ? ctx.get('workspaceRegistry') : undefined,
     workspaceController: typeof ctx.get === 'function' ? ctx.get('workspaceController') : undefined,
+    workspaceChanges: typeof ctx.get === 'function' ? ctx.get('workspaceChanges') : undefined,
+    attachments: typeof ctx.get === 'function' ? ctx.get('attachments') : undefined,
     sessionQuery: typeof ctx.get === 'function' ? ctx.get('sessionQuery') : undefined,
     dataFile: stateFilePath(),
     version: VERSION,
@@ -54,7 +56,7 @@ export function apply(ctx) {
       properties: {
         action: {
           type: 'string',
-          enum: ['status', 'list_sessions', 'list_groups', 'get_group', 'create_group', 'add_members', 'send'],
+          enum: ['status', 'list_sessions', 'list_groups', 'get_group', 'create_group', 'add_members', 'send', 'send_file'],
           description: '要执行的动作。',
         },
         nodeKey: { type: 'string', description: 'list_sessions 时的节点：local 或 peers[].id。' },
@@ -77,6 +79,10 @@ export function apply(ctx) {
           },
         },
         text: { type: 'string', description: 'send 时发送到群聊公共输入框的消息；会唤醒所有成员对话。' },
+        filePath: { type: 'string', description: 'send_file 时本机文件路径。' },
+        targetMemberId: { type: 'string', description: 'send_file 时的接收成员 memberId；all 表示所有成员，others（默认）表示除发送方外的成员。' },
+        targetDir: { type: 'string', description: 'send_file 时远端目标目录；可填绝对路径或相对当前群聊工作区的路径，留空使用群默认目录。' },
+        fileName: { type: 'string', description: 'send_file 时可选的接收文件名；默认沿用原文件名。' },
       },
       required: ['action'],
       additionalProperties: false,

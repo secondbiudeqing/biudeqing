@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Tailnet live group chat",
-    "description": "Connects DSH conversations on several devices to one live shared room over Tailscale while every conversation stays in its own device's workspace and tool environment. New rooms can create one sidebar group conversation per device, seed each with work context and imported history from the selected conversations, show remote messages and replies directly in the group conversation without duplicating your own messages, and archive those sidebar conversations when the room is deleted. Existing conversations can also be bound directly with other-side history imported as background context.",
+    "description": "Connects DSH conversations on several devices to one live shared room over Tailscale while every conversation stays in its own device's workspace and tool environment. New rooms can create one sidebar group conversation per device, seed each with work context and imported history from the selected conversations, show remote messages and replies directly in the group conversation without duplicating your own messages, and archive those sidebar conversations when the room is deleted. Existing conversations can also be bound directly with other-side history imported as background context. File sync: files produced by agents are mirrored immediately to other members; public-composer and chat-attachment files sync to all ends; and a manual file transfer UI lets you choose the target directory.",
     "detail": "docs/DETAIL.md"
   }
 }

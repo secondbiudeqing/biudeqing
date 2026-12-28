@@ -142,6 +142,7 @@ function normalizeGroup(raw) {
     createdAt: str(raw.createdAt, nowIso(), 60),
     updatedAt: str(raw.updatedAt, nowIso(), 60),
     autoReply: raw.autoReply !== false,
+    fileTargetDir: str(raw.fileTargetDir, '', 1000),
     seq,
     members: Array.isArray(raw.members) ? raw.members.map(normalizeMember).filter(Boolean).slice(0, MAX_GROUP_MEMBERS) : [],
     messages: messages.slice(-MAX_ROOM_MESSAGES),
