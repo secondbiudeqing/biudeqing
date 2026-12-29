@@ -30,12 +30,12 @@ import {
 import { extractText, truncateText } from './prompt.js'
 import { discoverTailscale, localTailscaleIps } from './tailnet.js'
 
-export const PROTOCOL_VERSION = 4
+export const PROTOCOL_VERSION = 5
 export const SERVICE_TAG = 'dsh-tailnet-group'
 const MAX_BODY_BYTES = 1024 * 1024
 const RELAY_PREFIX = 'tn-room-'
 const SEED_PREFIX = 'tn-seed-'
-const MIN_PEER_VERSION = '2.2.0'
+const MIN_PEER_VERSION = '2.2.1'
 const MAX_HISTORY_MESSAGES = 8
 const MAX_HISTORY_CHARS = 9000
 const MAX_WORK_CONTEXT_CHARS = 8000
@@ -163,7 +163,7 @@ export class TailnetGroupService {
     this.sessionQuery = options.sessionQuery ?? null
     this.dataFile = options.dataFile
     if (!this.dataFile) throw new Error('TailnetGroupService requires dataFile')
-    this.version = options.version || '2.2.0'
+    this.version = options.version || '2.2.1'
     this.fetchImpl = options.fetchImpl || globalThis.fetch
     this.discoverImpl = options.discoverImpl || discoverTailscale
     this.logger = options.logger || console
@@ -398,8 +398,30 @@ export class TailnetGroupService {
           },
       peers: this.state.peers.map((p) => this.#publicPeer(p)),
       groups: this.state.groups.map((g) => this.#groupSummary(g)),
+      joinedRooms: this.#joinedRoomSummaries(),
       bindingCount: this.state.bindings.length,
     }
+  }
+
+  #joinedRoomSummaries() {
+    const map = new Map()
+    for (const binding of this.state.bindings) {
+      if (binding.local) continue
+      if (map.has(binding.roomId)) continue
+      const last = binding.messages && binding.messages.length ? binding.messages[binding.messages.length - 1] : null
+      map.set(binding.roomId, {
+        id: binding.roomId, name: binding.roomName || '跨端群聊',
+        remote: true, connected: binding.connected !== false,
+        autoReply: binding.autoReply !== false,
+        memberCount: Array.isArray(binding.members) ? binding.members.length : 0,
+        messageCount: Number(binding.totalMessages) || 0,
+        sessionId: binding.sessionId, memberId: binding.memberId,
+        coordinators: binding.coordinatorName || '', coordinatorUrl: binding.coordinatorUrl || '',
+        lastMessagePreview: last ? truncateText(String(last.text || '').replace(/\s+/g, ' ').trim(), 120) : '',
+        lastMessageAt: last ? last.ts : '', lastError: binding.lastError || '',
+      })
+    }
+    return [...map.values()]
   }
 
   getGroupDetail(id) {
@@ -1418,6 +1440,45 @@ export class TailnetGroupService {
     return { removed: groupId, archivedSessions }
   }
 
+  async dissolveRoom(target) {
+    await this.ready
+    const needle = String(target || '').trim()
+    if (!needle) throw new ServiceError(400, 'bad-group', '缺少要解散的群聊 ID 或名称')
+    let group = this.state.groups.find((g) => g.id === needle)
+    if (!group) group = this.state.groups.find((g) => g.name === needle)
+    if (group) return this.deleteGroup(group.id)
+    let binding = this.state.bindings.find((b) => b.roomId === needle)
+    if (!binding) binding = this.state.bindings.find((b) => b.roomName === needle)
+    if (!binding) throw new ServiceError(404, 'group-not-found', '找不到这个群聊，可能已经解散')
+    if (binding.local) {
+      const localGroup = this.state.groups.find((g) => g.id === binding.roomId)
+      if (localGroup) return this.deleteGroup(localGroup.id)
+      this.#removeBindingAndArchive(binding)
+      this.#save()
+      return { removed: binding.roomId, localOnly: true, archivedSessions: binding.createdForGroup ? [binding.sessionId] : [] }
+    }
+    let result
+    try {
+      const data = await this.#coordinatorFetch(binding, `/v1/rooms/${encodeURIComponent(binding.roomId)}/dissolve`, {
+        method: 'POST', timeoutMs: 30000, body: {},
+      })
+      result = data.result || { removed: binding.roomId }
+    } catch (error) {
+      if ([403, 404, 405, 410].includes(error.status)) {
+        throw new ServiceError(502, 'coordinator-too-old', '群聊协调节点还不是 2.2.1+，需要先更新协调节点后再解散！')
+      }
+      throw new ServiceError(error.status || 502, 'dissolve-failed', `解散群聊失败：${errorMessage(error)}`)
+    }
+    const current = this.#getBinding(binding.roomId, binding.sessionId)
+    if (current) {
+      const created = current.createdForGroup === true
+      this.#removeBinding(current.roomId, current.sessionId)
+      this.#save()
+      if (created) await this.#archiveLocalSession(current.sessionId)
+    }
+    return result
+  }
+
   // ── Room messages ────────────────────────────────────────────────
 
   #appendRoomMessage(group, input) {
@@ -2210,6 +2271,13 @@ export class TailnetGroupService {
         const result = await this.#handleRoomFile(group, body)
         return sendJson(res, 200, { ok: true, service: SERVICE_TAG, result })
       }
+      const dissolveMatch = /^\/v1\/rooms\/([^/]+)\/dissolve$/.exec(pathname)
+      if (req.method === 'POST' && dissolveMatch) {
+        const groupId = decodeURIComponent(dissolveMatch[1])
+        this.#group(groupId)
+        const result = await this.deleteGroup(groupId)
+        return sendJson(res, 200, { ok: true, service: SERVICE_TAG, result })
+      }
       let match = /^\/v1\/sessions\/([^/]+)\/history$/.exec(pathname)
       if (req.method === 'GET' && match) {
         const sessionId = decodeURIComponent(match[1])
@@ -2301,10 +2369,12 @@ export class TailnetGroupService {
       if (method === 'DELETE' && match) return sendJson(res, 200, { ok: true, result: await this.removeMember(decodeURIComponent(match[1]), decodeURIComponent(match[2])) })
       match = /^\/groups\/([^/]+)\/composer$/.exec(sub)
       if (method === 'POST' && match) return sendJson(res, 200, { ok: true, result: await this.postComposerMessage(decodeURIComponent(match[1]), body.text) })
+      match = /^\/groups\/([^/]+)\/dissolve$/.exec(sub)
+      if (method === 'POST' && match) return sendJson(res, 200, { ok: true, result: await this.dissolveRoom(decodeURIComponent(match[1])) })
       match = /^\/groups\/([^/]+)$/.exec(sub)
       if (method === 'GET' && match) return sendJson(res, 200, { ok: true, group: this.getGroupDetail(decodeURIComponent(match[1])) })
       if (method === 'PATCH' && match) return sendJson(res, 200, { ok: true, result: await this.updateGroup(decodeURIComponent(match[1]), body) })
-      if (method === 'DELETE' && match) return sendJson(res, 200, { ok: true, result: await this.deleteGroup(decodeURIComponent(match[1])) })
+      if (method === 'DELETE' && match) return sendJson(res, 200, { ok: true, result: await this.dissolveRoom(decodeURIComponent(match[1])) })
 
       if (method === 'GET' && sub === '/session-room') {
         return sendJson(res, 200, { ok: true, result: await this.sessionRooms(url.searchParams.get('sessionId') || '') })
@@ -2342,23 +2412,34 @@ export class TailnetGroupService {
       }
       if (action === 'list_groups') {
         const groups = this.state.groups.map((g) => this.#groupSummary(g))
-        const summary = groups.length
-          ? `共有 ${groups.length} 个实时群聊：\n${groups.map((g) => `- ${g.name} | groupId=${g.id} | ${g.memberCount} 个成员 | ${g.messageCount} 条消息`).join('\n')}`
+        const joinedRooms = this.#joinedRoomSummaries()
+        const lines = groups.map((g) => `- ${g.name} | groupId=${g.id} | ${g.memberCount} 个成员 | ${g.messageCount} 条消息`)
+        const joinedLines = joinedRooms.map((r) => `- ${r.name} | roomId=${r.id} | 已加入的远端群聊 | ${r.memberCount} 个成员`)
+        const summary = groups.length || joinedRooms.length
+          ? `本地创建的群聊 ${groups.length} 个，加入的远端群聊 ${joinedRooms.length} 个：\n${[...lines, ...joinedLines].join('\n')}`
           : '还没有群聊。'
-        return { ok: true, summary, data: { groups } }
+        return { ok: true, summary, data: { groups, joinedRooms } }
       }
       if (action === 'get_group') {
-        const group = this.getGroupDetail(String(args?.groupId || ''))
-        const recent = group.messages.slice(-12).map((m) => {
-          const who = m.memberId ? `${m.memberName || '成员'}@${m.nodeName || ''}` : '群聊'
-          return `【${who}·${m.role}】${truncateText(m.text, 500)}`
-        })
-        const summary = [
-          `实时群聊「${group.name}」groupId=${group.id}，${group.members.length} 个成员、${group.messages.length} 条消息；对话留在各自设备原环境中，消息实时同步。`,
-          `成员：${group.members.map((m) => `${m.title}@${m.nodeName}(memberId=${m.id})`).join('；') || '无'}`,
-          recent.length ? `最近消息：\n${recent.join('\n')}` : '群里还没有消息。',
-        ].join('\n')
-        return { ok: true, summary, data: { group } }
+        const target = String(args?.groupId || args?.roomId || args?.groupName || '')
+        let group = null
+        try { group = this.getGroupDetail(target) } catch { group = null }
+        if (group) {
+          const recent = group.messages.slice(-12).map((m) => {
+            const who = m.memberId ? `${m.memberName || '成员'}@${m.nodeName || ''}` : '群聊'
+            return `【${who}·${m.role}】${truncateText(m.text, 500)}`
+          })
+          const summary = [
+            `实时群聊「${group.name}」groupId=${group.id}，${group.members.length} 个成员、${group.messages.length} 条消息；对话留在各自设备原环境中，消息实时同步。`,
+            `成员：${group.members.map((m) => `${m.title}@${m.nodeName}(memberId=${m.id})`).join('；') || '无'}`,
+            recent.length ? `最近消息：\n${recent.join('\n')}` : '群里还没有消息。',
+          ].join('\n')
+          return { ok: true, summary, data: { group } }
+        }
+        const binding = this.state.bindings.find((b) => b.roomId === target || b.roomName === target)
+        if (!binding) throw new ServiceError(404, 'group-not-found', '找不到这个群聊')
+        const summary = `远端群聊「${binding.roomName}」roomId=${binding.roomId}，本机成员 memberId=${binding.memberId}，协调节点=${binding.coordinatorName || binding.coordinatorUrl}；${binding.connected === false ? '当前离线' : '连接正常'}。`
+        return { ok: true, summary, data: { group: { id: binding.roomId, name: binding.roomName, remote: true, members: binding.members, messages: binding.messages.slice(-12) } } }
       }
       if (action === 'create_group') {
         const result = await this.createGroup({
@@ -2388,6 +2469,15 @@ export class TailnetGroupService {
           ok: true,
           summary: '消息已发到群聊公共输入框；所有成员对话会在各自原环境中收到并回复，回复会自动汇总到群聊。',
           data: { message: result.message },
+        }
+      }
+      if (action === 'delete_group' || action === 'dissolve_group') {
+        const target = String(args?.groupId || args?.roomId || args?.groupName || args?.name || '')
+        const result = await this.dissolveRoom(target)
+        return {
+          ok: true,
+          summary: `已解散群聊 ${target}，所有成员设备已解除绑定，为群创建的对话如有则已归档到侧边栏之外。`,
+          data: result,
         }
       }
       if (action === 'send_file') {

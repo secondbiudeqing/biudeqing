@@ -14,7 +14,7 @@ export const name = 'tailnet-group'
 export const inject = ['tools', 'webServer', 'sessionController']
 
 const UI_PREFIX = '/api/dsh-tailnet-group'
-const VERSION = '2.2.0'
+const VERSION = '2.2.1'
 
 export function apply(ctx) {
   const service = new TailnetGroupService({
@@ -56,11 +56,11 @@ export function apply(ctx) {
       properties: {
         action: {
           type: 'string',
-          enum: ['status', 'list_sessions', 'list_groups', 'get_group', 'create_group', 'add_members', 'send', 'send_file'],
+          enum: ['status', 'list_sessions', 'list_groups', 'get_group', 'create_group', 'add_members', 'send', 'send_file', 'delete_group', 'dissolve_group'],
           description: '要执行的动作。',
         },
         nodeKey: { type: 'string', description: 'list_sessions 时的节点：local 或 peers[].id。' },
-        groupId: { type: 'string', description: '群聊 ID（get_group / add_members / send）。' },
+        groupId: { type: 'string', description: '群聊 ID 或名称（get_group / add_members / send / send_file / delete_group / dissolve_group）。' },
         name: { type: 'string', description: 'create_group 时的群聊名称。' },
         autoReply: { type: 'boolean', description: 'create_group 时是否让其他成员的人类消息自动唤醒本对话代理，默认 true。' },
         createNew: { type: 'boolean', description: 'create_group 时是否为每台涉及的设备新建一个侧边栏群聊对话；默认 false（直接绑定所选对话）。' },

@@ -210,6 +210,13 @@ window.__ModuleLoader__.load({
       "pull.fileTargetDir": "文件同步目标目录（可选）",
       "pull.fileTargetDirPlaceholder": "留空则各端保存到 群聊工作区/tailnet-group-files",
       "group.groupSession": "群聊对话",
+      "group.remoteRooms": "已加入的远端群聊",
+      "group.remoteTag": "远端",
+      "group.dissolve": "解散",
+      "group.dissolveConfirm": "确认解散",
+      "group.dissolveHint": "解散群聊会通知所有成员设备解除绑定；为群新建的群聊对话会归档到侧边栏之外。",
+      "group.dissolved": "群聊已解散",
+      "live.offlineShort": "离线",
       "file.tooLarge": "单个文件上限 {size}",
       "file.readFailed": "读取本地文件失败",
       "file.attach": "添加文件",
@@ -435,6 +442,13 @@ window.__ModuleLoader__.load({
       "pull.fileTargetDir": "File sync target directory (optional)",
       "pull.fileTargetDirPlaceholder": "Leave empty to use <workspace>/tailnet-group-files on each end",
       "group.groupSession": "Group conversation",
+      "group.remoteRooms": "Joined remote rooms",
+      "group.remoteTag": "Remote",
+      "group.dissolve": "Dissolve",
+      "group.dissolveConfirm": "Confirm dissolve",
+      "group.dissolveHint": "Dissolving notifies every member device to unbind; group conversations created for the room are archived out of the sidebar.",
+      "group.dissolved": "Room dissolved",
+      "live.offlineShort": "Offline",
       "file.tooLarge": "Single file limit is {size}",
       "file.readFailed": "Failed to read the local file",
       "file.attach": "Add files",
@@ -1035,7 +1049,9 @@ window.__ModuleLoader__.load({
     // ── Live rooms tab ──────────────────────────────────────────────
     function GroupPanel({ state, tr, selectedGroupId, onSelectGroup, onGoPull, onAddMembers, onRefresh }) {
       const groups = (state.groups || []).slice().sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")))
+      const joinedRooms = Array.isArray(state.joinedRooms) ? state.joinedRooms : []
       const [detail, setDetail] = useState(null)
+      const [confirmRemoteId, setConfirmRemoteId] = useState("")
       const [detailError, setDetailError] = useState("")
       const [sendText, setSendText] = useState("")
       const [composerFiles, setComposerFiles] = useState([])
@@ -1077,6 +1093,7 @@ window.__ModuleLoader__.load({
         setManualDir("")
         setManualFile(null)
         setManualBusy(false)
+        setConfirmRemoteId("")
         setBusy("")
         setEditingName(false)
         setConfirmDelete(false)
@@ -1211,6 +1228,20 @@ window.__ModuleLoader__.load({
         await patchGroup({ fileTargetDir: value }, tr("common.saved"))
       }
 
+      const dissolveRemote = async (roomId) => {
+        if (!roomId || busy) return
+        setBusy("dissolve"); setNotice(null)
+        try {
+          await apiRequest("/groups/" + encodeURIComponent(roomId) + "/dissolve", { method: "POST", body: {} })
+          setConfirmRemoteId("")
+          if (selectedGroupId === roomId) onSelectGroup(null)
+          await onRefresh()
+          setNotice({ tone: "success", text: tr("group.dissolved") })
+        } catch (error) {
+          setNotice({ tone: "error", text: String(error.message || error) })
+        } finally { setBusy("") }
+      }
+
       const left = h("div", { style: { flex: "0 1 238px", minWidth: "200px", display: "flex", flexDirection: "column", gap: "8px", minWidth: 0 } },
         h("div", { style: S.wrap },
           h("span", { style: S.h3 }, tr("group.listTitle")),
@@ -1225,9 +1256,23 @@ window.__ModuleLoader__.load({
               h("span", { style: S.h3 }, g.name),
               h(Pill, { tone: "success" }, tr("live.live"))),
             h("span", { style: S.hint }, tr("group.memberCount", { n: g.memberCount }) + " · " + tr("group.msgCount", { n: g.messageCount })),
-            g.lastMessagePreview ? h("span", { style: S.hint }, g.lastMessagePreview) : null))))
+            g.lastMessagePreview ? h("span", { style: S.hint }, g.lastMessagePreview) : null))),
+        joinedRooms.length === 0 ? null : h("span", { style: S.label, marginTop: "4px" }, tr("group.remoteRooms")),
+        joinedRooms.length === 0 ? null : h("div", { style: S.col },
+          ...joinedRooms.map((r) => h("div", { key: r.id, style: S.groupListItem },
+            h("div", { style: S.wrap },
+              h("span", { style: S.h3 }, r.name),
+              h(Pill, { tone: r.connected === false ? "error" : "neutral" }, r.connected === false ? tr("live.offlineShort") : tr("group.remoteTag"))),
+            h("span", { style: S.hint }, tr("group.memberCount", { n: r.memberCount }) + " · " + (r.coordinators || r.coordinatorUrl || "")),
+            h("div", { style: S.row },
+              confirmRemoteId === r.id
+                ? h("span", { style: S.row },
+                    h(Btn, { small: true, danger: true, disabled: !!busy, onClick: () => dissolveRemote(r.id) }, busy === "dissolve" ? tr("common.saving") : tr("group.dissolveConfirm")),
+                    h(Btn, { small: true, disabled: !!busy, onClick: () => setConfirmRemoteId("") }, tr("common.cancel")))
+                : h(Btn, { small: true, danger: true, disabled: !!busy, title: tr("group.dissolveHint"), onClick: () => setConfirmRemoteId(r.id) }, tr("group.dissolve")))))),
+        !selectedGroupId ? h(Notice, { notice }) : null)
 
-      if (!groups.length) {
+      if (!groups.length && !joinedRooms.length) {
         return h("div", { style: S.card },
           h("h2", { style: S.h2 }, tr("group.emptyTitle")),
           h("p", { style: S.p }, tr("live.noMessages")),
@@ -1352,6 +1397,7 @@ window.__ModuleLoader__.load({
       const [text, setText] = useState("")
       const [files, setFiles] = useState([])
       const [busy, setBusy] = useState(false)
+      const [confirmDissolve, setConfirmDissolve] = useState(false)
       const [error, setError] = useState("")
       const scrollRef = useRef(null)
 
@@ -1367,7 +1413,7 @@ window.__ModuleLoader__.load({
       }, [sessionId])
 
       useEffect(() => {
-        setPayload(null); setExpanded(false); setActiveRoomId(""); setText(""); setFiles([]); setBusy(false); setError("")
+        setPayload(null); setExpanded(false); setActiveRoomId(""); setText(""); setFiles([]); setBusy(false); setConfirmDissolve(false); setError("")
         if (!sessionId) return undefined
         let alive = true
         let timer = null
@@ -1396,6 +1442,18 @@ window.__ModuleLoader__.load({
       const last = messages[messages.length - 1]
       const statusText = room.connected === false ? tr("live.dockDisconnected") : (room.autoReply === false ? tr("live.contextOnlyShort") : tr("live.autoShort"))
       const statusTone = room.connected === false ? "error" : (room.autoReply === false ? "neutral" : "success")
+
+      const dissolveRoom = async () => {
+        if (!room || busy) return
+        setBusy(true); setError("")
+        try {
+          await apiRequest("/groups/" + encodeURIComponent(room.roomId) + "/dissolve", { method: "POST", body: {} })
+          setConfirmDissolve(false)
+          await load()
+        } catch (err) {
+          setError(String(err.message || err))
+        } finally { setBusy(false) }
+      }
 
       const send = async () => {
         const value = text.trim()
@@ -1426,6 +1484,11 @@ window.__ModuleLoader__.load({
             ? h("select", { style: Object.assign({}, S.select, { width: "auto", maxWidth: "180px", padding: "2px 6px", fontSize: "12px" }), value: room.roomId, "aria-label": tr("live.dockTitle"), onChange: (e) => { setActiveRoomId(e.target.value); setText("") } },
                 ...rooms.map((r) => h("option", { key: r.roomId, value: r.roomId }, r.name)))
             : null,
+          confirmDissolve
+            ? h("span", { style: S.row },
+                h(Btn, { small: true, danger: true, disabled: busy, onClick: dissolveRoom }, busy ? tr("common.saving") : tr("group.dissolveConfirm")),
+                h(Btn, { small: true, disabled: busy, onClick: () => setConfirmDissolve(false) }, tr("common.cancel")))
+            : h(Btn, { small: true, danger: true, disabled: busy, title: tr("group.dissolveHint"), onClick: () => setConfirmDissolve(true) }, tr("group.dissolve")),
           h(Btn, { small: true, onClick: () => setExpanded((v) => !v) }, expanded ? tr("live.dockCollapse") : tr("live.dockExpand"))),
         room.connected === false && room.lastError ? h("span", { style: S.bannerErr() }, room.lastError) : null,
         !expanded
