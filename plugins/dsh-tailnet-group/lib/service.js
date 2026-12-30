@@ -163,7 +163,7 @@ export class TailnetGroupService {
     this.sessionQuery = options.sessionQuery ?? null
     this.dataFile = options.dataFile
     if (!this.dataFile) throw new Error('TailnetGroupService requires dataFile')
-    this.version = options.version || '2.2.1'
+    this.version = options.version || '2.2.2'
     this.fetchImpl = options.fetchImpl || globalThis.fetch
     this.discoverImpl = options.discoverImpl || discoverTailscale
     this.logger = options.logger || console
@@ -180,6 +180,9 @@ export class TailnetGroupService {
     this.toolCalls = new Map()
     this.syncedFiles = new Map()
     this.receivedFiles = new Map()
+    this.appendQueues = new Map()
+    this.fileQueue = Promise.resolve()
+    this.deliveryBackoff = new Map()
     this.pendingFileSync = new Set()
     this.ready = Promise.resolve()
   }
@@ -844,33 +847,57 @@ export class TailnetGroupService {
     }, AbortSignal.timeout(20000))
   }
 
+  async #withSessionAppendLock(sessionId, fn) {
+    const previous = this.appendQueues.get(sessionId) || Promise.resolve()
+    let release
+    const done = new Promise((resolve) => { release = resolve })
+    const chain = previous.catch(() => {}).then(() => done)
+    this.appendQueues.set(sessionId, chain)
+    await previous.catch(() => {})
+    try {
+      return await fn()
+    } finally {
+      release()
+      if (this.appendQueues.get(sessionId) === chain) this.appendQueues.delete(sessionId)
+    }
+  }
+
   async #appendVisibleText(sessionId, text) {
-    let agent = this.agents && typeof this.agents.get === 'function' ? this.agents.get(sessionId) : undefined
-    if (!agent) {
-      try {
-        const resolved = await this.sessionController.resolveAgent(sessionId)
-        if (resolved && resolved.error) {
-          const error = new Error(String(resolved.error.message || resolved.error.code || '无法打开对话'))
-          error.code = resolved.error.code
-          throw error
+    return this.#withSessionAppendLock(sessionId, async () => {
+      let agent = this.agents && typeof this.agents.get === 'function' ? this.agents.get(sessionId) : undefined
+      if (!agent && this.sessions && typeof this.sessions.get === 'function') {
+        const attached = this.sessions.get(sessionId)
+        if (attached && typeof attached.append === 'function') {
+          attached.append('user/message', freezeMessage(text), { surfaceOp: 'append' })
+          return true
         }
-        agent = resolved?.agent
-      } catch (error) {
-        const wrapped = new Error(`打开目标对话失败：${errorMessage(error)}`)
-        wrapped.code = error?.code
-        throw wrapped
       }
-    }
-    const session = (agent && agent.session) || (this.sessions && typeof this.sessions.get === 'function' ? this.sessions.get(sessionId) : undefined)
-    if (session && typeof session.append === 'function') {
-      session.append('user/message', freezeMessage(text), { surfaceOp: 'append' })
-      return true
-    }
-    if (agent && typeof agent.inject === 'function') {
-      agent.inject(freezeMessage(text))
-      return true
-    }
-    throw new Error('目标对话当前不可写入')
+      if (!agent) {
+        try {
+          const resolved = await this.sessionController.resolveAgent(sessionId)
+          if (resolved && resolved.error) {
+            const error = new Error(String(resolved.error.message || resolved.error.code || '无法打开对话'))
+            error.code = resolved.error.code
+            throw error
+          }
+          agent = resolved?.agent
+        } catch (error) {
+          const wrapped = new Error(`打开目标对话失败：${errorMessage(error)}`)
+          wrapped.code = error?.code
+          throw wrapped
+        }
+      }
+      const session = (agent && agent.session) || (this.sessions && typeof this.sessions.get === 'function' ? this.sessions.get(sessionId) : undefined)
+      if (session && typeof session.append === 'function') {
+        session.append('user/message', freezeMessage(text), { surfaceOp: 'append' })
+        return true
+      }
+      if (agent && typeof agent.inject === 'function') {
+        agent.inject(freezeMessage(text))
+        return true
+      }
+      throw new Error('目标对话当前不可写入')
+    })
   }
 
   async #localHistory(sessionId, limit = MAX_HISTORY_MESSAGES) {
@@ -916,15 +943,20 @@ export class TailnetGroupService {
   async #collectSourceHistories(sources) {
     const map = new Map()
     const warnings = []
-    await Promise.all(sources.map(async (source) => {
-      const key = `${source.nodeKey}::${source.sessionId}`
-      try {
-        map.set(key, await this.#historyForKey(source.nodeKey, source.sessionId, MAX_HISTORY_MESSAGES))
-      } catch (error) {
-        map.set(key, [])
-        warnings.push(`未能读取「${source.title}」的历史：${errorMessage(error)}`)
+    const queue = sources.slice()
+    const worker = async () => {
+      while (queue.length) {
+        const source = queue.shift()
+        const key = `${source.nodeKey}::${source.sessionId}`
+        try {
+          map.set(key, await this.#historyForKey(source.nodeKey, source.sessionId, MAX_HISTORY_MESSAGES))
+        } catch (error) {
+          map.set(key, [])
+          warnings.push(`未能读取「${source.title}」的历史：${errorMessage(error)}`)
+        }
       }
-    }))
+    }
+    await Promise.all(Array.from({ length: Math.min(2, queue.length) }, () => worker()))
     return { map, warnings }
   }
 
@@ -1172,32 +1204,60 @@ export class TailnetGroupService {
   async #readAttachmentBytes(attachment) {
     const ref = attachment?.ref
     if (!ref) throw new Error('附件引用缺失')
+    const readHostFile = async (hostPath) => {
+      const stat = await fs.stat(hostPath)
+      if (!stat.isFile()) throw new Error('附件宿主路径不是普通文件')
+      if (stat.size > MAX_FILE_BYTES) throw new Error(`文件超过 ${this.#formatBytes(MAX_FILE_BYTES)}，未同步`)
+      return await fs.readFile(hostPath)
+    }
     if (attachment.type === 'file') {
-      if (this.attachments && typeof this.attachments.readFileStream === 'function') {
-        const chunks = []
-        let total = 0
-        for await (const chunk of this.attachments.readFileStream(ref, AbortSignal.timeout(30000))) {
-          const buf = Buffer.from(chunk)
-          total += buf.length
-          if (total > MAX_FILE_BYTES) throw new Error(`文件超过 ${this.#formatBytes(MAX_FILE_BYTES)}，未同步`)
-          chunks.push(buf)
-        }
-        return Buffer.concat(chunks)
-      }
       if (this.attachments && typeof this.attachments.fileHostPath === 'function') {
         const hostPath = this.attachments.fileHostPath(ref)
-        if (hostPath) return await fs.readFile(hostPath)
+        if (hostPath) {
+          try { return await readHostFile(hostPath) } catch (error) {
+            if (errorMessage(error).includes('超过')) throw error
+          }
+        }
+      }
+      if (this.attachments && typeof this.attachments.readFileStream === 'function') {
+        const controller = new AbortController()
+        const timer = setTimeout(() => controller.abort(), 30000)
+        timer.unref?.()
+        const stream = this.attachments.readFileStream(ref, controller.signal)
+        const iterator = stream[Symbol.asyncIterator]()
+        try {
+          const chunks = []
+          let total = 0
+          while (true) {
+            const next = await iterator.next()
+            if (next.done) break
+            const buf = Buffer.from(next.value)
+            total += buf.length
+            if (total > MAX_FILE_BYTES) throw new Error(`文件超过 ${this.#formatBytes(MAX_FILE_BYTES)}，未同步`)
+            chunks.push(buf)
+          }
+          return Buffer.concat(chunks)
+        } finally {
+          clearTimeout(timer)
+          if (typeof iterator.return === 'function') {
+            try { await iterator.return() } catch { /* ignore */ }
+          }
+        }
       }
     } else if (attachment.type === 'image') {
       if (this.attachments && typeof this.attachments.imageHostPath === 'function') {
         const hostPath = this.attachments.imageHostPath(ref)
-        if (hostPath) return await fs.readFile(hostPath)
+        if (hostPath) {
+          try { return await readHostFile(hostPath) } catch (error) {
+            if (errorMessage(error).includes('超过')) throw error
+          }
+        }
       }
       if (this.attachments && typeof this.attachments.readImage === 'function') {
         const stored = await this.attachments.readImage(ref, AbortSignal.timeout(30000))
         if (stored?.data) return Buffer.from(stored.data)
         if (stored?.bytes) return Buffer.from(stored.bytes)
-        if (stored?.path) return await fs.readFile(stored.path)
+        if (stored?.path) return await readHostFile(stored.path)
       }
     }
     throw new Error('当前 DSH 版本没有提供可读取的附件宿主路径')
@@ -1629,22 +1689,46 @@ export class TailnetGroupService {
     await this.#flushPending(binding)
   }
 
+  #isWakeMessage(binding, message) {
+    return message?.role === 'user' && binding.autoReply !== false
+  }
+
   async #flushPending(binding) {
     let changed = false
     if (!Array.isArray(binding.pending)) binding.pending = []
+    const key = this.#bindingKey(binding.roomId, binding.sessionId)
+    const retryAt = this.deliveryBackoff.get(key) || 0
+    if (Date.now() < retryAt) return
+    if (retryAt) this.deliveryBackoff.delete(key)
     while (binding.pending.length > 0) {
-      const message = binding.pending[0]
-      let delivered = false
+      const first = binding.pending[0]
       try {
-        delivered = await this.#deliverInbound(binding, message)
+        if (this.#isWakeMessage(binding, first)) {
+          const delivered = await this.#deliverInbound(binding, first)
+          if (!delivered) break
+          binding.pending.shift()
+          changed = true
+          continue
+        }
+        // Batch consecutive context-only messages into one visible append. This
+        // cuts down session-log opens and agent resumes when a turn produces many
+        // assistant steps or several files arrive together.
+        let count = 0
+        while (count < binding.pending.length && count < 20 && !this.#isWakeMessage(binding, binding.pending[count])) count++
+        const batch = binding.pending.slice(0, Math.max(1, count))
+        const text = batch.map((message) => this.#formatRoomMessage(binding, message)).join('\n\n---\n\n')
+        await this.#appendVisibleText(binding.sessionId, text)
+        binding.pending.splice(0, batch.length)
+        changed = true
       } catch (error) {
         const text = errorMessage(error)
+        if (/too many open files|EMFILE|ENFILE/i.test(text) || error?.code === 'EMFILE' || error?.code === 'ENFILE') {
+          // Avoid hammering session/log opens while the process is out of file descriptors.
+          this.deliveryBackoff.set(key, Date.now() + 5000)
+        }
         if (binding.lastError !== text) { binding.lastError = text; changed = true }
         break
       }
-      if (!delivered) break
-      binding.pending.shift()
-      changed = true
     }
     if (binding.lastError && binding.pending.length === 0) { binding.lastError = ''; changed = true }
     if (changed) this.#save()
@@ -1837,6 +1921,12 @@ export class TailnetGroupService {
     if (paths.length) this.toolCalls.set(callId, { sessionId, paths, at: now })
   }
 
+  #enqueueFileTask(task) {
+    const run = this.fileQueue.catch(() => {}).then(task)
+    this.fileQueue = run.catch(() => {})
+    return run
+  }
+
   #onToolResultForFileSync(sessionId, event) {
     const data = event.data || {}
     const callId = String(data.callId || data.toolCallId || data.message?.toolCallId || '')
@@ -1846,7 +1936,7 @@ export class TailnetGroupService {
     this.toolCalls.delete(callId)
     if (data.isError === true || data.error || data.ok === false) return
     const timer = setTimeout(() => {
-      void this.#syncProducedFiles(sessionId, call.paths, '').catch((error) => {
+      void this.#enqueueFileTask(() => this.#syncProducedFiles(sessionId, call.paths, '')).catch((error) => {
         this.logger?.warn?.('[dsh-tailnet-group] 同步产出文件失败：' + errorMessage(error))
       })
     }, 180)
@@ -1857,7 +1947,7 @@ export class TailnetGroupService {
     if (!this.workspaceChanges || typeof this.workspaceChanges.summary !== 'function') return
     const summary = this.workspaceChanges.summary(sessionId, seq)
     if (!summary || !Array.isArray(summary.files) || !summary.files.length) return
-    await this.#syncProducedFiles(sessionId, summary.files.map((f) => f.path).filter(Boolean), summary.cwd || '')
+    await this.#enqueueFileTask(() => this.#syncProducedFiles(sessionId, summary.files.map((f) => f.path).filter(Boolean), summary.cwd || ''))
   }
 
   #isSkippedSyncPath(absPath) {

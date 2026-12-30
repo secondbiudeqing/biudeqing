@@ -14,6 +14,7 @@
 - **文件同步**：监听本地绑定对话的 `tool/call` 与 `tool/result`，对 `write`/`edit`/补丁类工具提取写入路径，并在工具完成后立即发送文件；`workspace/changes` 事件触发时读取 `workspaceChanges.summary()`，把同一轮里 shell 等产生的其他改动文件也同步出去（按路径和大小/修改时间去重）。默认保存到接收端群聊工作区的 `tailnet-group-files/<发送端>/<相对路径>`；群聊可设置默认目标目录，手动传输可临时指定目录（绝对路径，或相对接收端工作区）。单个文件上限 25 MB。
 - **文件通知**：文件落到接收端后，通过 `Session.append('user/message', …, {surfaceOp:'append'})` 在目标对话里写入一条带本地路径的可见上下文，代理下一轮可以直接用文件工具读取；不唤醒代理。公共输入框发文件后会再发一条公共消息唤醒各端。
 - **公共输入框/附件**：公共输入框文件通过 `/files/public` 同步到所有成员；群聊对话中 DSH 原生文件/图片附件会从 `attachments` 服务读取字节后同步给其他成员。所有文件传输都经协调节点校验成员身份和大小，再通过各端 `/v1/files/receive` 落盘（原子写入并自动创建目录）。
+- **资源与文件句柄**：同一会话的 `#appendVisibleText` 通过按 session 排队的锁串行执行；附件读取优先使用 `fileHostPath`/`imageHostPath`，先 `stat` 校验大小再 `fs.readFile`，回退流读取时显式调用 `iterator.return()` 关闭；自动产出文件同步通过全局串行队列；导入历史最多并发 2 个来源；入站投递遇到 `EMFILE`/`ENFILE` 时对该绑定退避 5 秒再重试。
 - **解散群聊**：协调节点删除群聊时会通知所有成员设备 `/v1/rooms/leave` 解除绑定并归档为群新建的群聊对话。成员设备可通过 `POST /groups/:id/dissolve`、`DELETE /groups/:id` 或工具动作 `delete_group`/`dissolve_group` 向协调节点调用 `/v1/rooms/:id/dissolve` 解散整个群；旧版协调节点没有该端点时会提示先升级。设置页会列出本机加入的远端群聊并带解散按钮。
 
 ## 使用
